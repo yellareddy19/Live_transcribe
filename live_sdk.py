@@ -191,7 +191,7 @@ MAX_KEY_TERMS, MAX_KEY_TERM_LEN = 100, 50
 
 
 def check_key_terms(terms):
-    """Stop with a clear message if KEY_TERMS breaks AssemblyAI's limits."""
+    """Return a list of problems with KEY_TERMS (empty list = valid for AssemblyAI)."""
     problems = []
     if len(terms) > MAX_KEY_TERMS:
         problems.append(f"{len(terms)} terms (max {MAX_KEY_TERMS})")
@@ -206,11 +206,15 @@ def check_key_terms(terms):
         if key in seen:
             problems.append(f"duplicate: {t!r} (same as {seen[key]!r})")
         seen[key] = t
+    return problems
+
+
+def require_valid_key_terms(terms=None):
+    """Terminal use: stop with a clear message if KEY_TERMS breaks AssemblyAI's limits."""
+    problems = check_key_terms(KEY_TERMS if terms is None else terms)
     if problems:
         sys.exit("KEY_TERMS in live_sdk.py is not valid:\n  - " + "\n  - ".join(problems))
 
-
-check_key_terms(KEY_TERMS)
 
 ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 
@@ -236,10 +240,14 @@ def load_env_file(path=ENV_FILE):
 
 
 load_env_file()
-API_KEY = os.environ.get("ASSEMBLYAI_API_KEY")
-if not API_KEY:
-    sys.exit(f"No AssemblyAI key found. Open this file, put your key after the = sign "
-             f"and save:\n    {ENV_FILE}\n    ASSEMBLYAI_API_KEY=your_key")
+API_KEY = os.environ.get("ASSEMBLYAI_API_KEY")   # may be None: the app asks for it
+
+
+def require_api_key():
+    """Terminal use: stop with a clear message if no key is in .env / the environment."""
+    if not API_KEY:
+        sys.exit(f"No AssemblyAI key found. Open this file, put your key after the = sign "
+                 f"and save:\n    {ENV_FILE}\n    ASSEMBLYAI_API_KEY=your_key")
 
 SAMPLE_RATE = 16000
 FRAMES_PER_BUFFER = 800  # 50 ms
@@ -247,8 +255,8 @@ FRAMES_PER_BUFFER = 800  # 50 ms
 logging.basicConfig(level=logging.WARNING)
 
 # Turn on colour codes in older Windows consoles
-if os.name == "nt":
-    os.system("")
+if os.name == "nt" and sys.stdout is not None and sys.stdout.isatty():
+    os.system("")   # only in a real terminal (the desktop app has no console)
 
 GREY, RESET = "\033[90m", "\033[0m"
 SAVE, RESTORE_CLEAR = "\0337", "\0338\033[J"
@@ -400,6 +408,8 @@ def computer_audio_stream():
 
 
 def main():
+    require_valid_key_terms()
+    require_api_key()
     client = RealTimeTranscriber(
         RealTimeTranscriberOptions(api_key=API_KEY,
                                    api_host="streaming.assemblyai.com")

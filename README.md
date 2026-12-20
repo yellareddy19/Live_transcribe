@@ -1,4 +1,4 @@
-# Live Transcribe — floating live-caption box
+# Lockline Live — floating live-caption box
 
 A small always-on-top caption window for Windows that shows a **live transcript of
 whatever your computer is playing** (Zoom, Teams, Meet, YouTube…) or of your
@@ -8,6 +8,25 @@ Important technical words are **bolded in light blue** as they appear.
 Built for technical interviews and meetings: the speech model is primed with a
 topic prompt and up to 100 key terms so product names, acronyms and model names
 (LangGraph, vLLM, QLoRA, Llama-3.1-8B, KEDA…) come out spelled correctly.
+
+## Download (Windows)
+
+1. Download **`LocklineLive-Setup.exe`** from the
+   [latest release](https://github.com/yellareddy19/Live_transcribe/releases/latest)
+   and run it. If Windows shows *"Windows protected your PC"*, click
+   **More info → Run anyway**: the app isn't code-signed. It installs for your user
+   only, with no admin rights needed.
+2. Create an account at [assemblyai.com](https://www.assemblyai.com/) and copy your
+   **API key** from the dashboard. Everyone uses their **own** key, and usage is billed to
+   that account.
+3. Open **Lockline Live** from the Start menu.
+   - Paste the key and press **Test** (✓).
+   - Press **Copy ChatGPT prompt**, paste it into ChatGPT or Claude, and fill in your
+     meeting.
+   - Paste the 4 blocks it returns into the boxes with the same names, then press **Start**.
+
+The app runs on Windows 10/11 (64-bit). It captures whatever plays through your speakers
+or headphones (Zoom, Teams, Meet…), or your microphone.
 
 ## Features
 
@@ -29,6 +48,39 @@ topic prompt and up to 100 key terms so product names, acronyms and model names
 - **Two colour themes** — dark (white text) or light (black text on see-through white).
 - **Accuracy tuning** — topic prompt + 100 key terms sent to AssemblyAI, checked
   against the API limits at start-up.
+
+## Lockline Live desktop app
+
+Install **`LocklineLive-Setup.exe`**. It's a per-user install with no admin rights needed, and it adds Start-menu and desktop shortcuts and an uninstaller. Then open **Lockline Live**.
+
+1. Enter your **AssemblyAI API key** and press **Test**, which should show ✓ Key works. The key is stored in Windows Credential Manager and never written to a file.
+2. Pick the **Speech model**:
+   - `assemblyai-stt-3-7-realtime-agent` (recommended)
+   - `assemblyai-stt-3-7-realtime` (meetings, cheaper)
+3. Pick the **Mode** (`max_accuracy`, `balanced` or `min_latency`), the **Audio source** (computer or mic) and the **Theme** (dark or light).
+4. Press **Copy ChatGPT prompt** and paste it into ChatGPT or Claude. Fill in the *MY INPUT* part with the purpose, topic, tech stack and an optional job description.
+5. ChatGPT answers with 4 code blocks. Paste each block into the box with the same name:
+   - `TOPIC_PROMPT`
+   - `KEY_TERMS` (90–100 terms, sent to AssemblyAI)
+   - `MASTER_TERMS` (bold only)
+   - `EXTRA_HIGHLIGHT_TERMS` (bold only)
+6. Press **Start**. Any problems are listed under the box they belong to, for example more than 100 key terms or a term over 50 characters. The caption box then opens.
+
+The paste boxes are forgiving. Bullets, numbering, quotes, markdown, smart quotes and dashes, code fences and headings are cleaned up automatically, and duplicates in the bold-only boxes are removed.
+
+**Profiles** keep everything except the key, so you can save one per meeting, such as "Cotiviti interview", with **Save as…**. They're stored in `%APPDATA%\Lockline Live\profiles`. The **⚙** button in the caption box returns to the setup screen. The reusable prompt is also in [`chatgpt_prompt.md`](chatgpt_prompt.md).
+
+### Build the app and installer
+
+```powershell
+.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-build.txt
+winget install JRSoftware.InnoSetup          # once
+powershell -ExecutionPolicy Bypass -File build\build.ps1
+```
+
+The build produces two things:
+- `dist\Lockline Live\LocklineLive.exe`, the portable app folder with spaCy bundled
+- `dist\LocklineLive-Setup.exe`, the installer
 
 ## Requirements
 
@@ -54,9 +106,10 @@ ASSEMBLYAI_API_KEY=your_key_here
 
 `.env` is listed in `.gitignore`, so the key is never committed.
 
-## Run
+## Run from source
 
-- Double-click **`run_box.bat`**, or
+- Double-click **`run_app.bat`** (Lockline Live app with the setup screen), or
+- double-click **`run_box.bat`** (caption box only, settings from `live_sdk.py` + `.env`), or
 - `python live_box.py` from any terminal — if a `.venv` exists in the folder, the
   script restarts itself with it automatically (so spaCy is always available).
 
@@ -101,7 +154,8 @@ The status in the top-left turns **● Live** (green) once connected. If it show
 
 - Audio goes **only** to AssemblyAI. That is the only network connection the box makes.
 - spaCy runs fully offline on your computer.
-- The API key lives in `.env` (git-ignored) and is never printed.
+- The API key is kept in Windows Credential Manager (app) or `.env` (git-ignored, source use), never in profiles, and never printed.
+- The ChatGPT prompt is copied by you; the app itself never calls ChatGPT or any other AI service.
 
 ## Tests
 
@@ -112,11 +166,20 @@ simulate words arriving one at a time:
 .venv\Scripts\python.exe test_bolding.py              # bolding, spaCy on
 .venv\Scripts\python.exe test_bolding.py --no-spacy   # box still works without spaCy
 .venv\Scripts\python.exe test_scroll_pause.py         # scrolling, wheel/touchpad, pause breaks
+.venv\Scripts\python.exe test_app.py                 # app: paste parser, validation, profiles, setup screen, ⚙
 ```
 
 ## Project structure
 
 ```
+app.py               Lockline Live entry point: setup screen -> caption box -> ⚙ -> setup
+setup_window.py      setup screen (key, profile, model, mode, audio, theme, 4 paste boxes)
+profiles.py          paste parser, validation, settings, profiles, key storage (no UI code)
+chatgpt_prompt.md    reusable ChatGPT prompt (also behind the "Copy ChatGPT prompt" button)
+build/               PyInstaller spec, Inno Setup script, build.ps1, icon generator
+assets/lockline.ico  app icon
+test_app.py          app tests
+run_app.bat          double-click launcher for the app (from source)
 live_box.py          floating caption window (UI, scrolling, bolding, themes)
 live_sdk.py          settings, key terms, .env loader, audio capture, AssemblyAI helpers
 highlighter.py       term matcher + spaCy background worker (no UI code)
@@ -134,6 +197,8 @@ CLAUDE.md            notes for AI coding assistants
 | Message | Fix |
 |---|---|
 | `spaCy bolding is off (...)` | Run with the project `.venv` (`run_box.bat`) or `pip install -r requirements.txt` |
-| `No AssemblyAI key found` | Put the key in `.env` (see Setup) |
+| `No AssemblyAI key found` | Put the key in `.env` (see Setup) — only for `live_box.py` / `live_sdk.py`; the app asks for it |
+| App: `✗ Key was rejected` | Copy the key again from the AssemblyAI dashboard and press **Test** |
+| App: anything else | See `%APPDATA%\\Lockline Live\\lockline.log` |
 | `KEY_TERMS in live_sdk.py is not valid` | Fix the listed problems: max 100 terms, 50 characters each, no duplicates |
 | `Could not find a loopback device` | Check your default playback device; run `python -m pyaudiowpatch` to list devices, or set `AUDIO_SOURCE = "mic"` |

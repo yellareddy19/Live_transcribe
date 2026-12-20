@@ -103,7 +103,12 @@ SENTENCE_END = re.compile(r"[.!?]+(?=[\s\"')\]]|$)|\n")
 
 
 class CaptionBox:
-    def __init__(self):
+    def __init__(self, settings=None, on_setup=None):
+        # settings: object with live_sdk's attribute names (the app's setup screen
+        # builds one); None = use live_sdk.py as before. on_setup: if given, a ⚙
+        # button closes the box and calls it (back to the setup screen).
+        self.cfg = settings if settings is not None else cfg
+        self.on_setup = on_setup
         self.ui_q = queue.Queue()
         self.stop_event = threading.Event()
         self.worker = None
@@ -112,20 +117,20 @@ class CaptionBox:
         self._wheel_acc = 0.0
         self.printed, self.finished = {}, set()
         # pause break: no words for this long -> next text starts after line breaks
-        self.pause_seconds = float(getattr(cfg, "PAUSE_GAP_SECONDS", 8))
-        self.pause_breaks = int(getattr(cfg, "PAUSE_LINE_BREAKS", 2))
+        self.pause_seconds = float(getattr(self.cfg, "PAUSE_GAP_SECONDS", 8))
+        self.pause_breaks = int(getattr(self.cfg, "PAUSE_LINE_BREAKS", 2))
         self.last_words_at = None       # time.monotonic() of the last words received
 
         # --- bolding setup (read settings at start-up) ---
-        self.bold_known = bool(getattr(cfg, "BOLD_KNOWN_TERMS", True))
-        self.matcher = TermMatcher(getattr(cfg, "HIGHLIGHT_TERMS", []))
-        self.highlight_color = getattr(cfg, "HIGHLIGHT_COLOR", None)
-        self.bold_style = getattr(cfg, "BOLD_STYLE", "blue")
+        self.bold_known = bool(getattr(self.cfg, "BOLD_KNOWN_TERMS", True))
+        self.matcher = TermMatcher(getattr(self.cfg, "HIGHLIGHT_TERMS", []))
+        self.highlight_color = getattr(self.cfg, "HIGHLIGHT_COLOR", None)
+        self.bold_style = getattr(self.cfg, "BOLD_STYLE", "blue")
         self.gen = 0                    # bumped by Clear: older spaCy results are ignored
         self.job_id = 0
         self.pending = {}               # job id -> (mark name, sentence text)
         self.nlp_worker = None
-        if getattr(cfg, "BOLD_SPACY", True):
+        if getattr(self.cfg, "BOLD_SPACY", True):
             self.nlp_worker = SpacyWorker(self.matcher).start()
 
         root = self.root = tk.Tk()
@@ -154,6 +159,11 @@ class CaptionBox:
             b = tk.Label(bar, text=txt, font=("Segoe UI", 10), padx=7, cursor="hand2")
             b.pack(side="right")
             b.bind("<Button-1>", lambda e, c=cmd: c())
+            self.buttons.append(b)
+        if on_setup is not None:
+            b = tk.Label(bar, text="⚙", font=("Segoe UI", 10), padx=7, cursor="hand2")
+            b.pack(side="right")
+            b.bind("<Button-1>", lambda e: self.open_setup())
             self.buttons.append(b)
         self.pause_btn = tk.Label(bar, text="⏸", font=("Segoe UI", 10), padx=7, cursor="hand2")
         self.pause_btn.pack(side="right")
@@ -187,7 +197,7 @@ class CaptionBox:
         # --- resize handles on all 4 edges + 4 corners ---
         self._make_resize_handles()
 
-        theme = getattr(cfg, "THEME", "dark")
+        theme = getattr(self.cfg, "THEME", "dark")
         self.theme = theme if theme in THEMES else "dark"
         self.apply_theme(self.theme)
 
@@ -537,6 +547,11 @@ class CaptionBox:
             self.pause_btn.configure(text="⏸")
             self.start()
 
+    def open_setup(self):
+        """⚙: close this box, then go back to the setup screen."""
+        self._go_setup = True
+        self.close()
+
     def close(self):
         self.stop_event.set()
         if self.nlp_worker:
@@ -551,6 +566,8 @@ class CaptionBox:
         except tk.TclError:
             pass
         self.root.destroy()
+        if getattr(self, "_go_setup", False) and self.on_setup:
+            self.on_setup()
 
     def set_status(self, txt, color):
         self.status.configure(text=txt, fg=color)
@@ -563,7 +580,7 @@ class CaptionBox:
         self.worker.start()
 
     def audio_chunks(self, stop):
-        gen = cfg.computer_audio_stream() if cfg.AUDIO_SOURCE == "computer" else cfg.microphone_stream()
+        gen = self.cfg.computer_audio_stream() if self.cfg.AUDIO_SOURCE == "computer" else self.cfg.microphone_stream()
         try:
             for chunk in gen:
                 if stop.is_set():
@@ -576,14 +593,14 @@ class CaptionBox:
         stop = self.stop_event
         q = self.ui_q
         client = RealTimeTranscriber(RealTimeTranscriberOptions(
-            api_key=cfg.API_KEY, api_host="streaming.assemblyai.com"))
+            api_key=self.cfg.API_KEY, api_host="streaming.assemblyai.com"))
         client.on(RealTimeEvents.Begin, lambda c, e: q.put(("status", "● Live", "#3CCB5A")))
         client.on(RealTimeEvents.Turn, lambda c, e: self.on_turn(e))
         client.on(RealTimeEvents.Error, lambda c, e: q.put(("status", f"⚠ {e}", "#FF6B6B")))
         try:
             client.connect(RealTimeParameters(
-                sample_rate=cfg.SAMPLE_RATE, speech_model=cfg.SPEECH_MODEL, mode=cfg.MODE,
-                prompt=cfg.TOPIC_PROMPT, keyterms_prompt=cfg.KEY_TERMS))
+                sample_rate=self.cfg.SAMPLE_RATE, speech_model=self.cfg.SPEECH_MODEL, mode=self.cfg.MODE,
+                prompt=self.cfg.TOPIC_PROMPT, keyterms_prompt=self.cfg.KEY_TERMS))
             client.stream(self.audio_chunks(stop))
         except Exception as ex:  # show problems in the box instead of crashing
             q.put(("status", f"⚠ {ex}", "#FF6B6B"))
@@ -594,11 +611,11 @@ class CaptionBox:
                 pass
 
     def on_turn(self, event):
-        turn = cfg._get(event, "turn_order", 0)
+        turn = self.cfg._get(event, "turn_order", 0)
         if turn in self.finished:
             return
-        end = bool(cfg._get(event, "end_of_turn"))
-        locked, live = cfg.split_words(event)
+        end = bool(self.cfg._get(event, "end_of_turn"))
+        locked, live = self.cfg.split_words(event)
         if end:
             locked, live = locked + live, []
         done = self.printed.get(turn, 0)
@@ -610,7 +627,7 @@ class CaptionBox:
             self.finished.add(turn)
             self.ui_q.put(("live", ""))
             self.ui_q.put(("add", "\n"))
-        elif cfg.SHOW_LIVE_WORD:
+        elif self.cfg.SHOW_LIVE_WORD:
             space = " " if self.printed.get(turn, 0) else ""
             self.ui_q.put(("live", (space + " ".join(live)) if live else ""))
 
@@ -729,4 +746,6 @@ class CaptionBox:
 
 
 if __name__ == "__main__":
+    cfg.require_valid_key_terms()
+    cfg.require_api_key()
     CaptionBox().root.mainloop()

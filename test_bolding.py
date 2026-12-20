@@ -139,11 +139,13 @@ def main():
     check(set(kt) <= set(cfg.MASTER_TERMS), "every key term comes from the master list")
     for bad, why in [(["x"] * 2, "duplicate"), (["a" * 51], "too long"),
                      ([f"t{i}" for i in range(101)], "too many")]:
+        check(bool(cfg.check_key_terms(bad)), f"key-term check reports {why}")
         try:
-            cfg.check_key_terms(bad)
-            check(False, f"startup check rejects {why}")
+            cfg.require_valid_key_terms(bad)
+            check(False, f"terminal start-up check stops on {why}")
         except SystemExit as ex:
-            check("KEY_TERMS" in str(ex), f"startup check rejects {why}")
+            check("KEY_TERMS" in str(ex), f"terminal start-up check stops on {why}")
+    check(cfg.check_key_terms(cfg.KEY_TERMS) == [], "current KEY_TERMS pass the check")
 
     box = live_box.CaptionBox()
     tick(box, 3)

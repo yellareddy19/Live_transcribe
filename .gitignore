@@ -4,3 +4,6 @@
 .venv/
 __pycache__/
 backup_*/
+dist/
+build/work/
+build/work_log.txt
