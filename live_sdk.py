@@ -1,0 +1,431 @@
+"""
+Live transcription with AssemblyAI (official SDK) + topic words + instant display.
+
+Setup (one time, in the VS Code terminal):
+    pip install -U assemblyai PyAudioWPatch numpy spacy
+    python -m spacy download en_core_web_sm     (optional: smart bolding in live_box.py)
+
+API key: put it in the .env file in this folder (loaded automatically):
+    ASSEMBLYAI_API_KEY=your_key
+
+Run:
+    python live_sdk.py               (Mac: python3 live_sdk.py)
+
+Display:
+    white text = locked in, will never change
+    grey text  = the word being spoken right now (may change for a moment)
+Stop with Ctrl+C.
+"""
+
+import logging
+import os
+import queue
+import sys
+import threading
+
+import numpy as np
+import pyaudiowpatch as pyaudio   # pip install PyAudioWPatch  (Windows)
+from assemblyai.streaming.v3 import (
+    BeginEvent,
+    RealTimeError,
+    RealTimeEvents,
+    RealTimeParameters,
+    RealTimeTranscriber,
+    RealTimeTranscriberOptions,
+    TerminationEvent,
+    TurnEvent,
+)
+
+# ---------------------------------------------------------------
+# EDIT BEFORE EACH MEETING
+# ---------------------------------------------------------------
+TOPIC_PROMPT = (
+    "Technical interview for a Senior AI/ML Engineer covering agentic AI with "
+    "LangGraph and MCP, RAG over large catalogs with hybrid search, LLM "
+    "fine-tuning with LoRA and DPO, serving with vLLM on AWS EKS, RAG evaluation "
+    "and guardrails, MLOps, PySpark and Databricks pipelines, fraud and healthcare "
+    "ML, Docker, Kubernetes, CI/CD, and teamwork. Spell technical terms, acronyms, "
+    "model names and product names exactly as engineers write them."
+)
+
+# Sent to AssemblyAI. Max 100 terms, each up to 50 characters, no duplicates
+# (checked at startup). Chosen for words a speech engine is likely to mishear.
+KEY_TERMS = [
+    # Agentic AI
+    "LangGraph", "LangChain", "LlamaIndex", "LangSmith", "Model Context Protocol",
+    "MCP", "MCP server", "A2A protocol", "LLM-as-a-judge", "Postgres checkpointer",
+    "human-in-the-loop", "ReAct", "CrewAI", "AutoGen",
+    # RAG and search
+    "RAG", "BM25", "HNSW", "k-NN", "RRF", "reciprocal rank fusion", "recall@10",
+    "OpenSearch", "FAISS", "Pinecone", "pgvector", "reranking",
+    # LLMs and fine-tuning
+    "LLM", "LoRA", "QLoRA", "PEFT", "DPO", "TRL", "RLHF", "SFT", "Llama-3.1-8B",
+    "Mistral-7B", "GPT-4o", "Claude", "BioClinicalBERT", "LayoutLMv3",
+    "Hugging Face", "vLLM", "FP8 quantization", "prefix caching", "KV cache",
+    "NVIDIA NeMo", "NeMo Guardrails", "PII redaction", "chain-of-thought",
+    # Evaluation and monitoring
+    "RAGAS", "ROUGE", "BLEU", "Evidently AI", "Arize AI", "Fiddler AI",
+    "Prometheus", "Grafana", "p99 latency", "NIST AI RMF",
+    # Cloud and MLOps
+    "SageMaker", "Bedrock", "EKS", "CodePipeline", "Textract", "KMS", "JWT",
+    "Vertex AI", "BigQuery", "Kubernetes", "kubectl", "Helm", "HPA", "KEDA",
+    "Terraform", "CI/CD", "GitHub Actions", "MLflow", "Airflow", "MLOps",
+    # Data engineering
+    "PySpark", "Databricks", "Delta Lake", "HiveQL", "HDFS", "Snowflake",
+    "DynamoDB", "Kafka",
+    # Machine learning
+    "PyTorch", "scikit-learn", "XGBoost", "LightGBM", "LSTM", "SHAP",
+    "TreeExplainer", "Optuna",
+    # APIs, domain and companies
+    "FastAPI", "Pydantic", "ICD-10", "Cotiviti", "Bandhan Bank",
+]
+
+# Used ONLY for bolding in the caption box. Never sent to AssemblyAI. No limit.
+MASTER_TERMS = [
+    # Agentic AI
+    "LangGraph", "LangChain", "LlamaIndex", "LangSmith", "multi-agent orchestration",
+    "multi-agent RAG", "Model Context Protocol", "MCP", "MCP server", "MCP client",
+    "A2A protocol", "Google A2A", "agent card", "tool calling", "function calling",
+    "LLM-as-a-judge", "Query Planner", "conditional routing", "Postgres checkpointer",
+    "human-in-the-loop", "ReAct", "CrewAI", "AutoGen",
+    # RAG and search
+    "RAG", "retrieval-augmented generation", "hybrid search", "BM25", "HNSW", "k-NN",
+    "RRF", "reciprocal rank fusion", "recall@10", "OpenSearch", "Amazon OpenSearch",
+    "FAISS", "Pinecone", "Chroma", "pgvector", "embeddings", "vector database",
+    "chunking", "reranking", "semantic search", "cosine similarity", "context window",
+    "hallucination",
+    # LLMs and fine-tuning
+    "LLM", "LoRA", "QLoRA", "PEFT", "DPO", "TRL", "RLHF", "SFT", "Llama-3.1-8B",
+    "Llama 3.1", "Mistral-7B", "GPT-4", "GPT-4o", "Claude", "BioClinicalBERT",
+    "LayoutLMv3", "Hugging Face", "HuggingFace", "transformer", "vLLM",
+    "FP8 quantization", "quantization", "continuous batching", "prefix caching",
+    "KV cache", "NVIDIA NeMo", "NeMo Guardrails", "guardrails", "prompt injection",
+    "PII redaction", "prompt engineering", "chain-of-thought", "few-shot", "tokens",
+    "inference",
+    # Evaluation and monitoring
+    "RAGAS", "faithfulness", "answer relevancy", "context recall", "context precision",
+    "ROUGE", "BLEU", "Evidently AI", "Arize AI", "Fiddler AI", "AWS Model Monitor",
+    "model drift", "data drift", "Prometheus", "Grafana", "p95 latency", "p99 latency",
+    "observability", "NIST AI RMF",
+    # Cloud and MLOps
+    "AWS", "SageMaker", "Bedrock", "EKS", "Lambda", "CodePipeline", "Aurora", "KMS",
+    "JWT", "Textract", "Azure ML", "Azure Data Lake Gen2", "Azure Event Hubs", "GCP",
+    "Vertex AI", "BigQuery", "Cloud Dataflow", "Google Cloud Storage", "Docker",
+    "Dockerfile", "Kubernetes", "kubectl", "Helm", "HPA", "KEDA", "autoscaling",
+    "Terraform", "Jenkins", "CI/CD", "GitHub Actions", "MLflow", "Airflow", "MLOps",
+    "model deployment", "microservices",
+    # Data engineering
+    "Python", "SQL", "PySpark", "Spark", "Scala", "Spark SQL", "HiveQL", "Hive",
+    "HDFS", "Hadoop", "Databricks", "Delta Lake", "Snowflake", "DynamoDB", "Oracle",
+    "Kafka", "Apache Kafka", "Spark Streaming", "Structured Streaming", "watermarking",
+    "micro-batch", "feature store", "point-in-time correct", "ETL", "data pipeline",
+    "partitioning", "bucketing", "predicate pushdown",
+    # Machine learning
+    "PyTorch", "TensorFlow", "scikit-learn", "XGBoost", "LightGBM", "Isolation Forest",
+    "autoencoder", "LSTM", "SHAP", "TreeExplainer", "LIME", "Optuna",
+    "Bayesian optimization", "stratified k-fold", "Prophet", "ARIMA",
+    "demand forecasting", "fraud detection", "AML", "anomaly detection",
+    # APIs and tools
+    "FastAPI", "Pydantic", "REST API", "async", "Git", "GitHub", "GitLab",
+    "GitHub Copilot", "Cursor", "Claude Code", "Tableau", "Power BI", "PyTest",
+    # Domain and companies
+    "ICD-10", "CMS", "EOB", "claims", "fraud waste and abuse", "PayPal", "Cotiviti",
+    "Bandhan Bank", "Tesco", "conversational commerce",
+]
+
+# Extra words worth bolding that are not in the master list.
+EXTRA_HIGHLIGHT_TERMS = [
+    "Llama", "Llama 3", "Mistral", "GPT", "OpenAI", "Azure OpenAI", "Anthropic",
+    "Gemini", "BERT", "RoBERTa", "Ollama", "Weaviate", "Milvus", "Qdrant", "Cohere",
+    "cross-encoder", "bi-encoder", "vector store", "embedding", "agentic", "AI agents",
+    "multi-agent", "fine-tuning", "LLMOps", "GenAI", "generative AI", "NLP", "NER",
+    "OCR", "GPU", "CUDA", "A100", "H100", "TensorRT", "Triton", "ONNX", "7B", "8B",
+    "70B", "Azure", "AKS", "ECR", "EC2", "S3", "IAM", "CloudWatch", "API Gateway",
+    "Step Functions", "Redshift", "Athena", "EMR", "Kinesis", "SQS", "SNS", "AWS Glue",
+    "Kubeflow", "Argo CD", "Istio", "Docker Compose", "pandas", "NumPy", "Jupyter",
+    "PostgreSQL", "Postgres", "Redis", "MongoDB", "Elasticsearch", "Unity Catalog",
+    "Delta Live Tables", "MLlib", "dbt", "Agile", "Scrum", "Jira", "Confluence",
+    "HIPAA", "PHI", "GDPR", "HL7", "FHIR", "NDCG", "MRR", "F1 score", "AUC",
+    "A/B testing", "canary deployment", "blue-green deployment", "OAuth", "RBAC",
+    "LangGraph Studio", "Streamlit", "Gradio", "SageMaker Pipelines",
+]
+
+HIGHLIGHT_TERMS = MASTER_TERMS + EXTRA_HIGHLIGHT_TERMS
+
+# Bold important words in the caption box (styling only, all done locally)
+BOLD_KNOWN_TERMS = True     # bold words from HIGHLIGHT_TERMS as soon as they appear
+BOLD_SPACY = True           # after each sentence, spaCy finds other important words
+# "blue"  = bold keywords in light blue (background stays the same)
+# "plain" = just bold, same colour as the other text
+BOLD_STYLE = "blue"
+HIGHLIGHT_COLOR = None      # optional text colour for bold words, e.g. "#FFD54F"
+                            # (when set, it is used instead of BOLD_STYLE)
+
+# Caption box: when nobody speaks for PAUSE_GAP_SECONDS, the next words start
+# PAUSE_LINE_BREAKS line breaks below the last text (2 = one empty line between),
+# so a new speaker is easy to spot. 0 turns it off.
+PAUSE_GAP_SECONDS = 8
+PAUSE_LINE_BREAKS = 2
+
+# Caption box colours: "dark" (white text on dark grey)
+#                   or "light" (black text on see-through white). 🎨 switches.
+THEME = "dark"
+
+# "assemblyai-stt-3-7-realtime"       = built for meetings / live captions (cheaper)
+# "assemblyai-stt-3-7-realtime-agent" = built for voice bots
+SPEECH_MODEL = "assemblyai-stt-3-7-realtime-agent"
+
+# "min_latency" (fastest) | "balanced" | "max_accuracy"
+MODE = "max_accuracy"
+
+# True = show the word being spoken in grey right away
+# False = only show locked words (nothing on screen ever changes)
+SHOW_LIVE_WORD = True
+
+# "computer" = what plays through your speakers/headphones (Zoom, YouTube...)
+# "mic"      = your microphone
+AUDIO_SOURCE = "computer"
+# ---------------------------------------------------------------
+
+MAX_KEY_TERMS, MAX_KEY_TERM_LEN = 100, 50
+
+
+def check_key_terms(terms):
+    """Stop with a clear message if KEY_TERMS breaks AssemblyAI's limits."""
+    problems = []
+    if len(terms) > MAX_KEY_TERMS:
+        problems.append(f"{len(terms)} terms (max {MAX_KEY_TERMS})")
+    seen = {}
+    for t in terms:
+        if not isinstance(t, str) or not t.strip():
+            problems.append(f"empty or non-text term: {t!r}")
+            continue
+        if len(t) > MAX_KEY_TERM_LEN:
+            problems.append(f"too long ({len(t)} > {MAX_KEY_TERM_LEN} chars): {t!r}")
+        key = t.strip().lower()
+        if key in seen:
+            problems.append(f"duplicate: {t!r} (same as {seen[key]!r})")
+        seen[key] = t
+    if problems:
+        sys.exit("KEY_TERMS in live_sdk.py is not valid:\n  - " + "\n  - ".join(problems))
+
+
+check_key_terms(KEY_TERMS)
+
+ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+
+
+def load_env_file(path=ENV_FILE):
+    """Read KEY=value lines from the .env file next to this script into os.environ.
+    A variable already set in the terminal wins. The values are never printed."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                name, value = line.split("=", 1)
+                name = name.strip()
+                if name.lower().startswith("export "):
+                    name = name[7:].strip()
+                value = value.strip().strip('"').strip("'")
+                if name and value and not os.environ.get(name):
+                    os.environ[name] = value
+    except FileNotFoundError:
+        pass
+
+
+load_env_file()
+API_KEY = os.environ.get("ASSEMBLYAI_API_KEY")
+if not API_KEY:
+    sys.exit(f"No AssemblyAI key found. Open this file, put your key after the = sign "
+             f"and save:\n    {ENV_FILE}\n    ASSEMBLYAI_API_KEY=your_key")
+
+SAMPLE_RATE = 16000
+FRAMES_PER_BUFFER = 800  # 50 ms
+
+logging.basicConfig(level=logging.WARNING)
+
+# Turn on colour codes in older Windows consoles
+if os.name == "nt":
+    os.system("")
+
+GREY, RESET = "\033[90m", "\033[0m"
+SAVE, RESTORE_CLEAR = "\0337", "\0338\033[J"
+
+printed = {}       # turn_order -> number of locked words printed
+finished = set()   # turns already completed
+tail_shown = [False]
+
+
+def _get(obj, name, default=None):
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def split_words(event):
+    """Return (locked_words, live_words) for this turn update."""
+    words = _get(event, "words") or []
+    texts = [_get(w, "text", "") for w in words]
+    if not words:
+        return [], (_get(event, "transcript", "") or "").split()
+    if _get(words[0], "word_is_final") is not None:
+        n = 0
+        for w in words:
+            if not _get(w, "word_is_final"):
+                break
+            n += 1
+        return texts[:n], texts[n:]
+    return texts[:-1], texts[-1:]   # fallback: last word is still live
+
+
+def clear_tail():
+    if tail_shown[0]:
+        sys.stdout.write(RESTORE_CLEAR)
+        tail_shown[0] = False
+
+
+def on_begin(client, event: BeginEvent):
+    print("Connected. Listening... (Ctrl+C to stop)\n")
+
+
+def on_turn(client, event: TurnEvent):
+    turn = _get(event, "turn_order", 0)
+    if turn in finished:
+        return  # duplicate formatted copy of a finished turn
+
+    end = bool(_get(event, "end_of_turn"))
+    locked, live = split_words(event)
+    if end:
+        locked, live = locked + live, []
+
+    clear_tail()
+
+    done = printed.get(turn, 0)
+    new = locked[done:]
+    if new:
+        sys.stdout.write(("" if done == 0 else " ") + " ".join(new))
+        printed[turn] = len(locked)
+
+    if end:
+        sys.stdout.write("\n")
+        finished.add(turn)
+    elif SHOW_LIVE_WORD and live:
+        sys.stdout.write(SAVE)
+        space = " " if printed.get(turn, 0) else ""
+        sys.stdout.write(space + GREY + " ".join(live) + RESET)
+        tail_shown[0] = True
+
+    sys.stdout.flush()
+
+
+def on_terminated(client, event: TerminationEvent):
+    clear_tail()
+    print(f"\nSession ended: {event.audio_duration_seconds} s of audio")
+
+
+def on_error(client, error: RealTimeError):
+    clear_tail()
+    print(f"\nError: {error}")
+
+
+def microphone_stream():
+    audio = pyaudio.PyAudio()
+    stream = audio.open(format=pyaudio.paInt16, channels=1, rate=SAMPLE_RATE,
+                        input=True, frames_per_buffer=FRAMES_PER_BUFFER)
+    try:
+        while True:
+            yield stream.read(FRAMES_PER_BUFFER, exception_on_overflow=False)
+    finally:
+        stream.stop_stream()
+        stream.close()
+        audio.terminate()
+
+
+def find_loopback(audio):
+    """Find the 'loopback' version of your default speakers/headphones."""
+    wasapi = audio.get_host_api_info_by_type(pyaudio.paWASAPI)
+    speakers = audio.get_device_info_by_index(wasapi["defaultOutputDevice"])
+    if speakers.get("isLoopbackDevice"):
+        return speakers
+    for dev in audio.get_loopback_device_info_generator():
+        if speakers["name"] in dev["name"]:
+            return dev
+    sys.exit("Could not find a loopback device for your speakers. "
+             "Run:  python -m pyaudiowpatch  to list devices.")
+
+
+def computer_audio_stream():
+    """Capture what your computer is playing, convert to 16 kHz mono 16-bit."""
+    audio = pyaudio.PyAudio()
+    dev = find_loopback(audio)
+    rate = int(dev["defaultSampleRate"])
+    channels = max(1, int(dev["maxInputChannels"]))
+    chunk = int(rate * 0.05)  # 50 ms
+    print(f"Capturing computer audio from: {dev['name']}")
+
+    q = queue.Queue()
+
+    def callback(in_data, frame_count, time_info, status):
+        q.put(in_data)
+        return (None, pyaudio.paContinue)
+
+    stream = audio.open(format=pyaudio.paInt16, channels=channels, rate=rate,
+                        input=True, input_device_index=dev["index"],
+                        frames_per_buffer=chunk, stream_callback=callback)
+    stream.start_stream()
+
+    silence = np.zeros(FRAMES_PER_BUFFER, dtype=np.int16).tobytes()
+    try:
+        while True:
+            try:
+                data = q.get(timeout=0.1)
+            except queue.Empty:
+                # Windows sends nothing when no sound is playing; send silence
+                yield silence
+                continue
+            pcm = np.frombuffer(data, dtype=np.int16)
+            if channels > 1:
+                pcm = pcm.reshape(-1, channels).mean(axis=1)
+            if rate != SAMPLE_RATE:
+                n_out = int(len(pcm) * SAMPLE_RATE / rate)
+                pcm = np.interp(np.linspace(0, len(pcm) - 1, n_out),
+                                np.arange(len(pcm)), pcm)
+            yield np.clip(pcm, -32768, 32767).astype(np.int16).tobytes()
+    finally:
+        stream.stop_stream()
+        stream.close()
+        audio.terminate()
+
+
+def main():
+    client = RealTimeTranscriber(
+        RealTimeTranscriberOptions(api_key=API_KEY,
+                                   api_host="streaming.assemblyai.com")
+    )
+    client.on(RealTimeEvents.Begin, on_begin)
+    client.on(RealTimeEvents.Turn, on_turn)
+    client.on(RealTimeEvents.Termination, on_terminated)
+    client.on(RealTimeEvents.Error, on_error)
+
+    client.connect(
+        RealTimeParameters(
+            sample_rate=SAMPLE_RATE,
+            speech_model=SPEECH_MODEL,
+            mode=MODE,
+            prompt=TOPIC_PROMPT,
+            keyterms_prompt=KEY_TERMS,
+        )
+    )
+    try:
+        source = computer_audio_stream() if AUDIO_SOURCE == "computer" else microphone_stream()
+        client.stream(source)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        client.disconnect(terminate=True)
+
+
+if __name__ == "__main__":
+    main()

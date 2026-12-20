@@ -1,0 +1,6 @@
+# private API key
+.env
+# virtual environment, Python cache and local backups
+.venv/
+__pycache__/
+backup_*/
