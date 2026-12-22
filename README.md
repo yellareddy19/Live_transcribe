@@ -28,6 +28,9 @@ topic prompt and up to 100 key terms so product names, acronyms and model names
 The app runs on Windows 10/11 (64-bit). It captures whatever plays through your speakers
 or headphones (Zoom, Teams, Meet…), or your microphone.
 
+**Upgrading:** run the new `LocklineLive-Setup.exe` over the old version. Your profiles
+and saved key are kept.
+
 ## Features
 
 - **Floating box** — no title bar, always on top, drag the top bar to move,
@@ -64,7 +67,7 @@ Install **`LocklineLive-Setup.exe`**. It's a per-user install with no admin righ
 2. Pick the **Speech model**:
    - `assemblyai-stt-3-7-realtime-agent` (recommended)
    - `assemblyai-stt-3-7-realtime` (meetings, cheaper)
-3. Pick the **Mode** (`max_accuracy`, `balanced` or `min_latency`), the **Audio source** (computer or mic) and the **Theme** (dark or light).
+3. Pick the **Mode** (`max_accuracy`, `balanced` or `min_latency`), the **Audio source** (computer or mic) and the **Theme** (dark or light). Optionally tick **Read-along** and pick its **Microphone** (see below).
 4. Press **Copy ChatGPT prompt** and paste it into ChatGPT or Claude. Fill in the *MY INPUT* part with the purpose, topic, tech stack and an optional job description.
 5. ChatGPT answers with 4 code blocks. Paste each block into the box with the same name:
    - `TOPIC_PROMPT`
@@ -75,7 +78,33 @@ Install **`LocklineLive-Setup.exe`**. It's a per-user install with no admin righ
 
 The paste boxes are forgiving. Bullets, numbering, quotes, markdown, smart quotes and dashes, code fences and headings are cleaned up automatically, and duplicates in the bold-only boxes are removed.
 
-**Profiles** keep everything except the key, so you can save one per meeting, such as "Cotiviti interview", with **Save as…**. They're stored in `%APPDATA%\Lockline Live\profiles`. The **⚙** button in the caption box returns to the setup screen. The reusable prompt is also in [`chatgpt_prompt.md`](chatgpt_prompt.md).
+**Profiles** keep everything except the key, so you can save one per meeting, such as "Backend interview", with **Save as…**. They're stored in `%APPDATA%\Lockline Live\profiles`. The **⚙** button in the caption box returns to the setup screen. The reusable prompt is also in [`chatgpt_prompt.md`](chatgpt_prompt.md).
+
+### Read-along (yellow highlight)
+
+Read-along shows which word of the captions you are reading aloud: a **yellow
+highlight** sits on that word and moves with you.
+
+1. On the setup screen, tick **Read-along** and choose the **Microphone**, for example
+   *Microphone Array (…)* (the laptop's built-in mic) or your headset. *Windows default
+   microphone* uses whatever Windows has selected.
+2. Press **Start**. **🎤 Read-along** in green appears under the box once it's listening.
+3. Read the captions aloud in a normal voice. You can be muted in Zoom; read-along uses
+   its own connection to the microphone.
+
+How it behaves:
+
+- The yellow appears after about 3 words and trails your voice by about 1 second.
+- It follows both the white (final) and the grey (still being spoken) words.
+- It only marks words that are **in the caption box**. Talking about something else
+  ("uh", "you know", your own sentences) leaves the yellow where it was.
+- **Skipping ahead** (up to ~400 words) is followed after 2–3 matching words.
+  **Going back** to re-read needs 3 matching words, or 4 if it's far back.
+- A word must be on screen for 1.5 s before it can turn yellow. That stops the
+  speaker's voice coming out of your speakers from being mistaken for yours.
+- Keep the speaker volume low (or use headphones) so the mic hears mostly you.
+- Read-along opens a **second AssemblyAI session**, so streaming time is billed
+  twice while it's on. Untick it when you don't need it.
 
 ### Build the app and installer
 
@@ -156,10 +185,14 @@ The status in the top-left turns **● Live** (green) once connected. If it show
 | `SPEECH_MODEL`, `MODE` | AssemblyAI streaming model and latency/accuracy mode |
 | `SHOW_LIVE_WORD` | Show the word being spoken in grey |
 | `AUDIO_SOURCE` | `"computer"` (what you hear) or `"mic"` |
+| `READ_ALONG` | Yellow highlight on the word you read aloud (`True`/`False`) |
+| `MIC_DEVICE` | Microphone name (or part of it) for read-along and `"mic"` captions; `""` = Windows default |
 
 ## Privacy
 
 - Audio goes **only** to AssemblyAI. That is the only network connection the box makes.
+  With read-along on, your microphone audio also goes to AssemblyAI (a second session);
+  its words are only used to move the highlight and are never shown or saved.
 - spaCy runs fully offline on your computer.
 - The API key is kept in Windows Credential Manager (app) or `.env` (git-ignored, source use), never in profiles, and never printed.
 - The ChatGPT prompt is copied by you; the app itself never calls ChatGPT or any other AI service.
@@ -209,6 +242,10 @@ CLAUDE.md            notes for AI coding assistants
 | `spaCy bolding is off (...)` | Run with the project `.venv` (`run_box.bat`) or `pip install -r requirements.txt` |
 | `No AssemblyAI key found` | Put the key in `.env` (see Setup) — only for `live_box.py` / `live_sdk.py`; the app asks for it |
 | App: `✗ Key was rejected` | Copy the key again from the AssemblyAI dashboard and press **Test** |
+| `⏳ AssemblyAI busy – retrying` | Too many sessions were opened in a short time (e.g. quick restarts). It retries by itself; nothing to do |
+| `⏳ Audio device busy – retrying` | Windows briefly refused the sound device. It retries by itself |
+| `🎤 ⚠ …` under the box | Read-along's microphone or session failed. The captions keep working; check the **Microphone** choice |
+| Yellow doesn't appear | Make sure **🎤 Read-along** is green and that you read words that are **in** the box; give it about 3 words |
 | App: anything else | See `%APPDATA%\\Lockline Live\\lockline.log` |
 | `KEY_TERMS in live_sdk.py is not valid` | Fix the listed problems: max 100 terms, 50 characters each, no duplicates |
 | `Could not find a loopback device` | Check your default playback device; run `python -m pyaudiowpatch` to list devices, or set `AUDIO_SOURCE = "mic"` |

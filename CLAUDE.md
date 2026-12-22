@@ -14,7 +14,8 @@ with keyword bolding done locally.
   on_setup=…)`; ⚙ returns to setup. One Tk root at a time. `LOCKLINE_SELFTEST=<json path>`
   auto-presses Start and writes a report (used to verify builds).
 - `setup_window.py` — setup screen (Tk). Key (+Test in a worker thread), profiles,
-  model/mode/audio/theme dropdowns, 4 paste boxes with counters, inline errors.
+  model/mode/audio/theme dropdowns, Read-along checkbox + Microphone dropdown
+  (`profiles.microphone_choices`), 4 paste boxes with counters, inline errors.
 - `profiles.py` — no Tk. `parse_terms`/`parse_prompt`, `validate`, `build_settings`
   (a namespace with live_sdk's attribute names), JSON profiles in
   `%APPDATA%\Lockline Live` (`LOCKLINE_DATA_DIR` overrides), key via `keyring`
@@ -34,16 +35,19 @@ with keyword bolding done locally.
 - `chatgpt_prompt.md` — reusable prompt; bundled into the exe for the Copy button.
 - `build/` — `lockline.spec` (PyInstaller, one-folder, windowed), `installer.iss`
   (Inno Setup, per-user), `build.ps1`, `make_icon.py`. Output in `dist/` (git-ignored).
-
 - `live_box.py` — `CaptionBox(settings=None, on_setup=None)` reads every setting from
   `self.cfg` (app settings, or the `live_sdk` module when None). `CaptionBox`: window, resize handles, themes, scrolling, pause
-  breaks, bolding glue. Re-launches itself with `.venv` Python when run as `__main__`.
+  breaks, bolding glue. `_session()` runs one AssemblyAI session (`run` = captions,
+  `run_mic` = read-along). Re-launches itself with `.venv` Python when run as `__main__`.
 - `live_sdk.py` — settings (EDIT BEFORE EACH MEETING block), `KEY_TERMS` +
   `check_key_terms()`, `HIGHLIGHT_TERMS`, `.env` loader, audio generators,
-  `split_words()` / `_get()` helpers, and a standalone terminal transcriber.
+  `split_words()` / `_get()` helpers, and a standalone terminal transcriber. Audio:
+  `computer_audio_stream()` (loopback, retries a refused start), `microphone_stream(name)`
+  (named device at its native rate → 16 kHz mono), `list_microphones()`, `PA_LOCK`.
 - `highlighter.py` — `TermMatcher` (pure Python phrase matcher) and
   `SpacyWorker` (background thread). No Tk code here; keep it that way.
-- `test_bolding.py`, `test_scroll_pause.py` — offline tests (see below).
+- `test_bolding.py`, `test_scroll_pause.py`, `test_app.py`, `test_read_along.py` —
+  offline tests (see below).
 
 ## Threads and data flow
 
@@ -54,13 +58,17 @@ UI thread: pump() every 50 ms
     -> inserts text, known-term bolding, sentence -> SpacyWorker.submit()
 spaCy thread: SpacyWorker._run()
     -> results queue -> pump() -> _apply_spacy_results() adds "bold" tags
+read-along thread (CaptionBox.run_mic / on_read_turn, only with READ_ALONG)
+    -> read_q (turn, words, end) and ui_q ("mic" status)
+    -> pump() -> _apply_reading() -> ReadingTracker.hear() -> "reading" tag
 ```
 
 ## Hard rules
 
 1. **Bolding is styling only.** Never delay, reorder or change transcript text for it.
    `on_turn` (transcription thread) must stay cheap: it only enqueues.
-2. **Tk is touched only on the UI thread.** Worker threads communicate via queues.
+2. **Tk is touched only on the UI thread.** Worker threads communicate via queues, and
+   must never drop the last reference to a CaptionBox (see `_FINISHING`).
 3. **No new network connections.** AssemblyAI is the only one; spaCy loads the
    installed model offline. Tests block sockets to enforce this.
 4. **Never print, log or commit the API key.** The app stores it with `keyring` only; it must
@@ -81,7 +89,6 @@ spaCy thread: SpacyWorker._run()
   host error") with `BUSY_RETRY_WAITS`; closing waits ≤3 s for sessions to disconnect;
   closed boxes with live session threads stay in `_FINISHING` so Tk objects are never
   freed off the UI thread (Tcl_AsyncDelete abort).
-
 - **Text positions:** spaCy results are applied relative to a per-sentence Tk mark
   (left gravity) and re-verified against the stored sentence text before tagging.
   Don't switch to absolute indices — text keeps arriving and old lines get trimmed.
@@ -120,6 +127,18 @@ After changing app code, rebuild (`build\build.ps1`) and check the exe with
 
 They create real Tk windows (needs a desktop session), stub out the AssemblyAI
 connection (`CaptionBox.start`), and feed words one at a time through `on_turn`.
+
+## Build and release
+
+- `build\build.ps1` builds in `%LOCALAPPDATA%\LocklineBuild` (OneDrive locks `build/work`
+  and `dist/` inside the project); only `dist\LocklineLive-Setup.exe` lands in the repo
+  folder. From a PowerShell 5.1 tool, run it as `powershell.exe -File build\build.ps1`
+  (PyInstaller's stderr otherwise counts as an error).
+- Version: `AppVersion` in `build/installer.iss`. Release = tag `vX.Y.Z` pushed with git,
+  then `gh release create vX.Y.Z dist\LocklineLive-Setup.exe --verify-tag` with notes
+  that include the installer's SHA-256. The repo is public; `releases/latest` is the
+  download link in README. Never publish personal term lists (the bundled first-run
+  profile is the neutral `sample_profile.json`).
 
 ## Skills
 
