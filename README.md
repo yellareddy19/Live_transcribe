@@ -43,6 +43,13 @@ or headphones (Zoom, Teams, Meet…), or your microphone.
     companies, products, people, places, acronyms, CamelCase and letter+digit
     tokens (`GPT-5`, `p99`, `SLOs`). Filler and common words are never bolded.
   - Bolding is styling only — it never delays or changes the transcript.
+- **Read-along (optional)** — tick *Read-along* and read the transcript aloud (you can
+  be muted in Zoom): a **yellow highlight** follows the word you're on. A second
+  AssemblyAI session listens to your microphone; side comments are ignored, skipping
+  ahead or re-reading is followed once 2–3 words match, and the speaker's own voice
+  coming back through your speakers is filtered out. It also follows the grey (not yet
+  final) words, so long speech without pauses works. Choose the **Microphone**
+  (e.g. the laptop's built-in mic) on the setup screen; a normal speaking voice is enough.
 - **Pause breaks** — after 8 s with no speech, the next words start on a new
   paragraph so a new speaker is easy to spot.
 - **Two colour themes** — dark (white text) or light (black text on see-through white).
@@ -167,6 +174,7 @@ simulate words arriving one at a time:
 .venv\Scripts\python.exe test_bolding.py --no-spacy   # box still works without spaCy
 .venv\Scripts\python.exe test_scroll_pause.py         # scrolling, wheel/touchpad, pause breaks
 .venv\Scripts\python.exe test_app.py                 # app: paste parser, validation, profiles, setup screen, ⚙
+.venv\Scripts\python.exe test_read_along.py          # read-along tracker, yellow highlight, microphone choice
 ```
 
 ## Project structure
@@ -180,6 +188,8 @@ build/               PyInstaller spec, Inno Setup script, build.ps1, icon genera
 assets/lockline.ico  app icon
 test_app.py          app tests
 run_app.bat          double-click launcher for the app (from source)
+reading_tracker.py   read-along: matches what you say to the transcript (no UI code)
+test_read_along.py   read-along tests
 live_box.py          floating caption window (UI, scrolling, bolding, themes)
 live_sdk.py          settings, key terms, .env loader, audio capture, AssemblyAI helpers
 highlighter.py       term matcher + spaCy background worker (no UI code)

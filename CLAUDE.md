@@ -20,6 +20,17 @@ with keyword bolding done locally.
   `%APPDATA%\Lockline Live` (`LOCKLINE_DATA_DIR` overrides), key via `keyring`
   (`LOCKLINE_NO_KEYRING=1` disables), `check_api_key`. `MODELS[0]` (realtime-agent) is
   the recommended default.
+- `reading_tracker.py` — no Tk. Read-along: `ReadingTracker.add_word(key, text)` for every
+  shown word, `hear(turn, words, end)` with the user's mic words → new key or None. Fuzzy
+  tail alignment; jumps need 2–3 matching words; words newer than `echo_seconds` (1.5 s)
+  are ignored (speaker echo). CaptionBox keys words by Tk marks `rw{n}` (left gravity),
+  tag `"reading"` (yellow bg); a 2nd AssemblyAI session (`run_mic`) feeds `on_read_turn`
+  → `read_q` → `_apply_reading()` in `pump()`. Off unless `READ_ALONG`. Mic chosen by
+  `MIC_DEVICE` (`live_sdk.microphone_stream(name)`, "" = Windows default).
+  Grey live words are followed too (`set_live`, marks `lv{k}`, `_note_live`): the
+  realtime-agent model marks **no** word final until the speaker pauses, so long speech
+  is all grey. A live word that turns final keeps its index and first-seen time.
+  `LOCKLINE_READ_DEBUG=<folder>` logs every read-along decision + records the mic (local).
 - `chatgpt_prompt.md` — reusable prompt; bundled into the exe for the Copy button.
 - `build/` — `lockline.spec` (PyInstaller, one-folder, windowed), `installer.iss`
   (Inno Setup, per-user), `build.ps1`, `make_icon.py`. Output in `dist/` (git-ignored).
@@ -64,6 +75,13 @@ spaCy thread: SpacyWorker._run()
 
 ## Gotchas
 
+- **Audio/sessions:** PortAudio init/open/terminate is not thread-safe — always under
+  `live_sdk.PA_LOCK` (2 captures starting together segfaulted). `_session()` retries
+  "busy" refusals (AssemblyAI "Too many concurrent sessions", Windows "Unanticipated
+  host error") with `BUSY_RETRY_WAITS`; closing waits ≤3 s for sessions to disconnect;
+  closed boxes with live session threads stay in `_FINISHING` so Tk objects are never
+  freed off the UI thread (Tcl_AsyncDelete abort).
+
 - **Text positions:** spaCy results are applied relative to a per-sentence Tk mark
   (left gravity) and re-verified against the stored sentence text before tagging.
   Don't switch to absolute indices — text keeps arriving and old lines get trimmed.
@@ -86,13 +104,14 @@ spaCy thread: SpacyWorker._run()
 
 ## Running tests
 
-Always run all four before committing UI, bolding or app changes:
+Always run all five before committing UI, bolding or app changes:
 
 ```powershell
 .venv\Scripts\python.exe test_bolding.py
 .venv\Scripts\python.exe test_bolding.py --no-spacy
 .venv\Scripts\python.exe test_scroll_pause.py
 .venv\Scripts\python.exe test_app.py
+.venv\Scripts\python.exe test_read_along.py
 ```
 
 Set `PYTHONIOENCODING=utf-8` when piping test output (the tests print emoji).

@@ -21,6 +21,7 @@ import logging
 import os
 import queue
 import sys
+import time
 import threading
 
 import numpy as np
@@ -185,6 +186,14 @@ SHOW_LIVE_WORD = True
 # "computer" = what plays through your speakers/headphones (Zoom, YouTube...)
 # "mic"      = your microphone
 AUDIO_SOURCE = "computer"
+
+# Read-along: True = a second AssemblyAI session listens to YOUR microphone and a
+# yellow highlight follows the word you are reading aloud (you can be muted in Zoom).
+READ_ALONG = False
+
+# Microphone for "mic" audio and read-along: "" = Windows default microphone, or
+# (part of) a device name, e.g. "Microphone Array" for a laptop's built-in mic.
+MIC_DEVICE = ""
 # ---------------------------------------------------------------
 
 MAX_KEY_TERMS, MAX_KEY_TERM_LEN = 100, 50
@@ -250,6 +259,10 @@ def require_api_key():
                  f"and save:\n    {ENV_FILE}\n    ASSEMBLYAI_API_KEY=your_key")
 
 SAMPLE_RATE = 16000
+# PortAudio is not thread-safe while it starts up, opens devices or shuts down. With
+# read-along the speaker capture and the mic capture run in two threads, so every
+# PyAudio() / open / close / terminate goes through this lock (streams still run in parallel).
+PA_LOCK = threading.RLock()
 FRAMES_PER_BUFFER = 800  # 50 ms
 
 logging.basicConfig(level=logging.WARNING)
@@ -338,17 +351,91 @@ def on_error(client, error: RealTimeError):
     print(f"\nError: {error}")
 
 
-def microphone_stream():
+def list_microphones():
+    """Full names of the microphones Windows offers (WASAPI inputs, no loopbacks)."""
+    with PA_LOCK:
+        return _list_microphones()
+
+
+def _list_microphones():
     audio = pyaudio.PyAudio()
-    stream = audio.open(format=pyaudio.paInt16, channels=1, rate=SAMPLE_RATE,
-                        input=True, frames_per_buffer=FRAMES_PER_BUFFER)
+    try:
+        wasapi = audio.get_host_api_info_by_type(pyaudio.paWASAPI)["index"]
+        names = []
+        for i in range(audio.get_device_count()):
+            d = audio.get_device_info_by_index(i)
+            if d["hostApi"] == wasapi and d["maxInputChannels"] > 0 and not d.get("isLoopbackDevice"):
+                if d["name"] not in names:
+                    names.append(d["name"])
+        return names
+    except Exception:
+        return []
+    finally:
+        audio.terminate()
+
+
+def find_microphone(audio, name):
+    """WASAPI input device whose name is `name` (or contains it, ignoring case)."""
+    if not name:
+        return None
+    wasapi = audio.get_host_api_info_by_type(pyaudio.paWASAPI)["index"]
+    devs = [audio.get_device_info_by_index(i) for i in range(audio.get_device_count())]
+    devs = [d for d in devs if d["hostApi"] == wasapi and d["maxInputChannels"] > 0
+            and not d.get("isLoopbackDevice")]
+    for d in devs:
+        if d["name"] == name:
+            return d
+    for d in devs:
+        if name.lower() in d["name"].lower():
+            return d
+    return None
+
+
+def _to_16k_mono(data, channels, rate):
+    pcm = np.frombuffer(data, dtype=np.int16)
+    if channels > 1:
+        pcm = pcm.reshape(-1, channels).mean(axis=1)
+    if rate != SAMPLE_RATE:
+        n_out = int(len(pcm) * SAMPLE_RATE / rate)
+        pcm = np.interp(np.linspace(0, len(pcm) - 1, n_out), np.arange(len(pcm)), pcm)
+    return np.clip(pcm, -32768, 32767).astype(np.int16).tobytes()
+
+
+def microphone_stream(device_name=None):
+    """16 kHz mono 16-bit audio from a microphone: `device_name` (see MIC_DEVICE),
+    or the Windows default microphone when empty / not found."""
+    with PA_LOCK:
+        audio = pyaudio.PyAudio()
+        try:
+            dev = find_microphone(audio, device_name)
+        except Exception:
+            dev = None
+        if device_name and dev is None:
+            print(f"Microphone {device_name!r} not found - using the Windows default microphone.")
+        try:
+            if dev is None:
+                stream = audio.open(format=pyaudio.paInt16, channels=1, rate=SAMPLE_RATE,
+                                    input=True, frames_per_buffer=FRAMES_PER_BUFFER)
+                rate, channels, frames = SAMPLE_RATE, 1, FRAMES_PER_BUFFER
+            else:
+                rate = int(dev["defaultSampleRate"])
+                channels = max(1, min(2, int(dev["maxInputChannels"])))
+                frames = int(rate * 0.05)                       # 50 ms
+                print(f"Microphone: {dev['name']}")
+                stream = audio.open(format=pyaudio.paInt16, channels=channels, rate=rate, input=True,
+                                    input_device_index=dev["index"], frames_per_buffer=frames)
+        except Exception:
+            audio.terminate()
+            raise
     try:
         while True:
-            yield stream.read(FRAMES_PER_BUFFER, exception_on_overflow=False)
+            data = stream.read(frames, exception_on_overflow=False)
+            yield data if dev is None else _to_16k_mono(data, channels, rate)
     finally:
-        stream.stop_stream()
-        stream.close()
-        audio.terminate()
+        with PA_LOCK:
+            stream.stop_stream()
+            stream.close()
+            audio.terminate()
 
 
 def find_loopback(audio):
@@ -366,23 +453,38 @@ def find_loopback(audio):
 
 def computer_audio_stream():
     """Capture what your computer is playing, convert to 16 kHz mono 16-bit."""
-    audio = pyaudio.PyAudio()
-    dev = find_loopback(audio)
-    rate = int(dev["defaultSampleRate"])
-    channels = max(1, int(dev["maxInputChannels"]))
-    chunk = int(rate * 0.05)  # 50 ms
-    print(f"Capturing computer audio from: {dev['name']}")
-
     q = queue.Queue()
 
     def callback(in_data, frame_count, time_info, status):
         q.put(in_data)
         return (None, pyaudio.paContinue)
 
-    stream = audio.open(format=pyaudio.paInt16, channels=channels, rate=rate,
-                        input=True, input_device_index=dev["index"],
-                        frames_per_buffer=chunk, stream_callback=callback)
-    stream.start_stream()
+    # Windows occasionally refuses to start the loopback for a moment
+    # ("Unanticipated host error"), e.g. right after it was closed while a mic
+    # opens. Try again after a short pause before giving up.
+    for attempt, pause in enumerate((0.25, 0.5, 1.0, 2.0, None)):
+        with PA_LOCK:
+            audio = pyaudio.PyAudio()
+            try:
+                dev = find_loopback(audio)
+                rate = int(dev["defaultSampleRate"])
+                channels = max(1, int(dev["maxInputChannels"]))
+                chunk = int(rate * 0.05)  # 50 ms
+                if attempt == 0:
+                    print(f"Capturing computer audio from: {dev['name']}")
+                stream = audio.open(format=pyaudio.paInt16, channels=channels, rate=rate,
+                                    input=True, input_device_index=dev["index"],
+                                    frames_per_buffer=chunk, stream_callback=callback)
+                stream.start_stream()
+                break
+            except OSError:
+                audio.terminate()
+                if pause is None:
+                    raise
+            except BaseException:
+                audio.terminate()
+                raise
+        time.sleep(pause)
 
     silence = np.zeros(FRAMES_PER_BUFFER, dtype=np.int16).tobytes()
     try:
@@ -402,9 +504,10 @@ def computer_audio_stream():
                                 np.arange(len(pcm)), pcm)
             yield np.clip(pcm, -32768, 32767).astype(np.int16).tobytes()
     finally:
-        stream.stop_stream()
-        stream.close()
-        audio.terminate()
+        with PA_LOCK:
+            stream.stop_stream()
+            stream.close()
+            audio.terminate()
 
 
 def main():

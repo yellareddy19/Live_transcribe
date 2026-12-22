@@ -186,6 +186,18 @@ class SetupWindow:
             self._label(grid, title, bold=True, width=18 if c == 0 else 8).grid(
                 row=r, column=c, sticky="w", pady=3, padx=(0 if c == 0 else 14, 0))
             self._option(grid, choices, var).grid(row=r, column=c + 1, sticky="ew", pady=3)
+        self.read_var = tk.BooleanVar(value=False)
+        self._label(grid, "Read-along", bold=True, width=18).grid(row=2, column=0, sticky="w", pady=3)
+        tk.Checkbutton(grid, variable=self.read_var, bg=C["bg"], fg=C["fg"], selectcolor=C["field"],
+                       activebackground=C["bg"], activeforeground=C["fg"], font=self.font, anchor="w",
+                       text="Yellow highlight follows the word I read aloud (uses my microphone, "
+                            "a 2nd AssemblyAI session; OK if muted in Zoom)"
+                       ).grid(row=2, column=1, columnspan=3, sticky="w", pady=3)
+        self.mic_var = tk.StringVar()
+        self.mic_choices = pf.microphone_choices()
+        self._label(grid, "Microphone", bold=True, width=18).grid(row=3, column=0, sticky="w", pady=3)
+        self.mic_menu = self._option(grid, self.mic_choices, self.mic_var)
+        self.mic_menu.grid(row=3, column=1, columnspan=3, sticky="ew", pady=3)
 
         # --- paste boxes ---
         self.boxes, self.counters, self.notes = {}, {}, {}
@@ -258,9 +270,19 @@ class SetupWindow:
         self.mode_var.set(self._label_for(pf.MODES, data.get("mode")))
         self.audio_var.set(self._label_for(pf.AUDIO_SOURCES, data.get("audio")))
         self.theme_var.set(self._label_for(pf.THEMES, data.get("theme")))
+        self.read_var.set(str(data.get("read_along", "0")) == "1")
+        self._set_mic_choices(data.get("mic", ""))
         for n in self.notes.values():
             n.configure(text="")
         self.update_counters()
+
+    def _set_mic_choices(self, saved):
+        self.mic_choices = pf.microphone_choices(saved)
+        menu = self.mic_menu["menu"]
+        menu.delete(0, "end")
+        for _, label in self.mic_choices:
+            menu.add_command(label=label, command=tk._setit(self.mic_var, label))
+        self.mic_var.set(self._label_for(self.mic_choices, saved))
 
     def fields(self):
         d = {name: t.get("1.0", "end-1c") for name, t in self.boxes.items()}
@@ -268,6 +290,8 @@ class SetupWindow:
         d["mode"] = self._value_for(pf.MODES, self.mode_var.get())
         d["audio"] = self._value_for(pf.AUDIO_SOURCES, self.audio_var.get())
         d["theme"] = self._value_for(pf.THEMES, self.theme_var.get())
+        d["read_along"] = "1" if self.read_var.get() else "0"
+        d["mic"] = self._value_for(self.mic_choices, self.mic_var.get())
         return d
 
     # ---------------------------------------------------------------- counters

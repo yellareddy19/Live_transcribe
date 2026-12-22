@@ -76,7 +76,10 @@ def main():
                               spacy_error=str(getattr(box.nlp_worker, "error", "") or ""),
                               highlight_terms=len(settings.HIGHLIGHT_TERMS),
                               model=settings.SPEECH_MODEL, mode=settings.MODE,
-                              topic=settings.TOPIC_PROMPT[:70], key_terms=len(settings.KEY_TERMS))
+                              topic=settings.TOPIC_PROMPT[:70], key_terms=len(settings.KEY_TERMS),
+                              read_along=getattr(settings, "READ_ALONG", False),
+                              mic_device=getattr(settings, "MIC_DEVICE", ""),
+                              mic_status=box.mic_status.cget("text"))
                 t = box.text
                 r = t.tag_ranges("bold")
                 report.update(text=t.get("1.0", box._ins()).strip(),

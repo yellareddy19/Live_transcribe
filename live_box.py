@@ -76,6 +76,26 @@ from assemblyai.streaming.v3 import (
     RealTimeTranscriberOptions,
 )
 from highlighter import SpacyWorker, TermMatcher
+from reading_tracker import ReadingTracker, norm_word, same_word
+
+# Diagnostics: LOCKLINE_READ_DEBUG=<folder> logs read-along decisions and records the
+# read-along mic to that folder (local files only). Off unless set.
+READ_DEBUG = os.environ.get("LOCKLINE_READ_DEBUG", "")
+
+
+def _record_debug_audio(gen):
+    import wave
+    w = wave.open(os.path.join(READ_DEBUG, time.strftime("readalong_mic_%H%M%S.wav")), "wb")
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+    try:
+        for chunk in gen:
+            w.writeframes(chunk)
+            yield chunk
+    finally:
+        w.close()
+        gen.close()
+
+_FINISHING = []     # closed boxes whose session threads were still running (UI thread only)
 
 THEMES = {
     # see = alpha used when see-through is on; start_see = see-through when chosen
@@ -99,6 +119,8 @@ FOLLOW_RESUME_SECONDS = 20               # after scrolling back, auto-follow res
 SPACING1, SPACING3, PADY = 2, 4, 8
 KNOWN_LOOKBACK = 80                      # chars re-checked so multi-word terms can complete
 MAX_LINES = 3000                         # oldest lines are dropped after this (long meetings)
+READ_BG, READ_FG = "#FFE34D", "#000000"   # read-along: yellow word, black text
+WORD_RE = re.compile(r"\S+")
 SENTENCE_END = re.compile(r"[.!?]+(?=[\s\"')\]]|$)|\n")
 
 
@@ -133,6 +155,15 @@ class CaptionBox:
         if getattr(self.cfg, "BOLD_SPACY", True):
             self.nlp_worker = SpacyWorker(self.matcher).start()
 
+        # --- read-along: yellow word where the user is reading aloud (2nd session, mic) ---
+        self.read_along = bool(getattr(self.cfg, "READ_ALONG", False))
+        self.tracker = ReadingTracker() if self.read_along else None
+        self.read_q = queue.Queue()     # mic thread -> UI thread
+        self.read_words = {}            # mark name -> (length, word text)
+        self.live_marks = []            # marks of the grey live words (lv0, lv1, ...)
+        self.read_seq = 0
+        self.mic_worker = None
+
         root = self.root = tk.Tk()
         root.title("Live captions")
         root.overrideredirect(True)           # no Windows title bar
@@ -152,6 +183,10 @@ class CaptionBox:
         bar.pack(fill="x", side="top")
         self.status = tk.Label(bar, text="● Connecting…", fg="#E0B000", font=("Segoe UI", 9))
         self.status.pack(side="left", padx=8)
+        self.mic_status = tk.Label(bar, text="🎤 …" if self.read_along else "", fg="#9A9A9A",
+                                   font=("Segoe UI", 9))
+        if self.read_along:
+            self.mic_status.pack(side="left")
         self.buttons = []
         for txt, cmd in [("✕", self.close), ("🗑", self.clear), ("🎨", self.cycle_theme),
                          ("◐", self.toggle_alpha),
@@ -187,6 +222,7 @@ class CaptionBox:
         self.text.pack(fill="both", expand=True)
         self.text.tag_configure("live")
         self.text.tag_configure("bold", font=self.bold_font)   # created after "live" -> wins
+        self.text.tag_configure("reading", background=READ_BG, foreground=READ_FG)  # wins over both
         self.text.insert("end", "\n" * PAD_LINES, "pad")
         self.text.mark_set("sent_start", "1.0")
         self.text.mark_gravity("sent_start", "left")
@@ -215,6 +251,7 @@ class CaptionBox:
         self.inner.configure(bg=th["bg"])
         self.bar.configure(bg=th["bar"])
         self.status.configure(bg=th["bar"])
+        self.mic_status.configure(bg=th["bar"])
         self.live_btn.configure(bg=th["bar"])
         for b in self.buttons:
             b.configure(bg=th["bar"], fg=th["btn"])
@@ -529,6 +566,7 @@ class CaptionBox:
 
     def clear(self):
         self._cancel_bolding()
+        self._reset_reading()
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
         self.text.insert("end", "\n" * PAD_LINES, "pad")
@@ -566,8 +604,27 @@ class CaptionBox:
         except tk.TclError:
             pass
         self.root.destroy()
+        self._wait_for_sessions()
+        # A session still finishing keeps a reference to this box. Keep the box referenced
+        # from the UI thread too, so its Tk objects are never freed by that worker
+        # thread (Tcl aborts the app then). Boxes whose sessions ended are dropped here.
+        _FINISHING[:] = [b for b in _FINISHING + [self] if b._sessions_alive()]
         if getattr(self, "_go_setup", False) and self.on_setup:
             self.on_setup()
+
+    def _sessions_alive(self):
+        return any(isinstance(t, threading.Thread) and t.is_alive()
+                   for t in (getattr(self, "worker", None), getattr(self, "mic_worker", None)))
+
+    def _wait_for_sessions(self, timeout=3.0):
+        """After the window is gone, give the AssemblyAI sessions up to `timeout` s to
+        end properly. Otherwise a quick restart can hit "Too many concurrent sessions"
+        because the old sessions are still open on the server."""
+        deadline = time.monotonic() + timeout
+        for t in (getattr(self, "worker", None), getattr(self, "mic_worker", None)):
+            if isinstance(t, threading.Thread) and t.is_alive() \
+                    and t is not threading.current_thread():
+                t.join(max(0.0, deadline - time.monotonic()))
 
     def set_status(self, txt, color):
         self.status.configure(text=txt, fg=color)
@@ -578,9 +635,15 @@ class CaptionBox:
         self.printed, self.finished = {}, set()
         self.worker = threading.Thread(target=self.run, daemon=True)
         self.worker.start()
+        if self.read_along:
+            self.mic_worker = threading.Thread(target=self.run_mic, args=(self.stop_event,),
+                                               daemon=True)
+            self.mic_worker.start()
 
-    def audio_chunks(self, stop):
-        gen = self.cfg.computer_audio_stream() if self.cfg.AUDIO_SOURCE == "computer" else self.cfg.microphone_stream()
+    def audio_chunks(self, stop, gen=None):
+        if gen is None:
+            gen = self.cfg.computer_audio_stream() if self.cfg.AUDIO_SOURCE == "computer" \
+                else self.cfg.microphone_stream(getattr(self.cfg, "MIC_DEVICE", "") or None)
         try:
             for chunk in gen:
                 if stop.is_set():
@@ -589,26 +652,206 @@ class CaptionBox:
         finally:
             gen.close()
 
+    # AssemblyAI refuses a session when an account opens too many at once / too quickly
+    # (e.g. several quick restarts), and Windows now and then refuses to start a sound
+    # device for a while. Those errors are retried after these waits (s).
+    BUSY_RETRY_WAITS = (2, 4, 8, 15, 15, 15)
+
+    @staticmethod
+    def _retry_reason(text):
+        """'AssemblyAI busy' / 'Audio device busy' for errors worth retrying, else None."""
+        t = str(text).lower()
+        if "too many" in t or "concurrent" in t or "rate limit" in t or "1008" in t:
+            return "AssemblyAI busy"
+        if "unanticipated host error" in t or "-9999" in t:
+            return "Audio device busy"
+        return None
+
+    def _session(self, stop, kind, live_text, prefix, on_turn, make_audio):
+        """One AssemblyAI session. `kind` is the ui_q message type ("status" or "mic").
+        A "busy" refusal (AssemblyAI or sound device) is retried (status shows ⏳);
+        other errors are shown and end it."""
+        q = self.ui_q
+        waits = list(self.BUSY_RETRY_WAITS)
+        while not stop.is_set():
+            errors = []
+
+            def on_error(c, e):
+                errors.append(str(e))
+                if not (self._retry_reason(e) and waits):
+                    q.put((kind, f"{prefix}⚠ {e}", "#FF6B6B"))
+            client = RealTimeTranscriber(RealTimeTranscriberOptions(
+                api_key=self.cfg.API_KEY, api_host="streaming.assemblyai.com"))
+            client.on(RealTimeEvents.Begin, lambda c, e: q.put((kind, live_text, "#3CCB5A")))
+            client.on(RealTimeEvents.Turn, lambda c, e: on_turn(e))
+            client.on(RealTimeEvents.Error, on_error)
+            audio = self.audio_chunks(stop, make_audio())
+            try:
+                client.connect(RealTimeParameters(
+                    sample_rate=self.cfg.SAMPLE_RATE, speech_model=self.cfg.SPEECH_MODEL,
+                    mode=self.cfg.MODE, prompt=self.cfg.TOPIC_PROMPT,
+                    keyterms_prompt=self.cfg.KEY_TERMS))
+                client.stream(audio)
+            except Exception as ex:  # show problems in the box instead of crashing
+                errors.append(str(ex))
+                if not (self._retry_reason(ex) and waits):
+                    q.put((kind, f"{prefix}⚠ {ex}", "#FF6B6B"))
+            finally:
+                # Release the sound device now (stream() can return mid-way when the
+                # server refuses), so a retry or restart can open it again.
+                try:
+                    audio.close()
+                except Exception:
+                    pass
+                try:
+                    client.disconnect(terminate=True)
+                except Exception:
+                    pass
+            reason = self._retry_reason(errors[-1]) if errors else None
+            if stop.is_set() or not reason or not waits:
+                return
+            wait = waits.pop(0)
+            q.put((kind, f"{prefix}⏳ {reason} – retrying in {wait}s", "#E0B341"))
+            stop.wait(wait)
+
     def run(self):
         stop = self.stop_event
-        q = self.ui_q
-        client = RealTimeTranscriber(RealTimeTranscriberOptions(
-            api_key=self.cfg.API_KEY, api_host="streaming.assemblyai.com"))
-        client.on(RealTimeEvents.Begin, lambda c, e: q.put(("status", "● Live", "#3CCB5A")))
-        client.on(RealTimeEvents.Turn, lambda c, e: self.on_turn(e))
-        client.on(RealTimeEvents.Error, lambda c, e: q.put(("status", f"⚠ {e}", "#FF6B6B")))
-        try:
-            client.connect(RealTimeParameters(
-                sample_rate=self.cfg.SAMPLE_RATE, speech_model=self.cfg.SPEECH_MODEL, mode=self.cfg.MODE,
-                prompt=self.cfg.TOPIC_PROMPT, keyterms_prompt=self.cfg.KEY_TERMS))
-            client.stream(self.audio_chunks(stop))
-        except Exception as ex:  # show problems in the box instead of crashing
-            q.put(("status", f"⚠ {ex}", "#FF6B6B"))
-        finally:
+        self._session(stop, "status", "● Live", "", self.on_turn, lambda: None)
+
+    def run_mic(self, stop):
+        """Read-along: a second AssemblyAI session on the microphone. Its words are
+        never shown; they only move the yellow highlight (see reading_tracker.py).
+        Mic problems never stop the main captions."""
+        def make_audio():
+            gen = self.cfg.microphone_stream(getattr(self.cfg, "MIC_DEVICE", "") or None)
+            return _record_debug_audio(gen) if READ_DEBUG else gen
+        self._session(stop, "mic", "🎤 Read-along", "🎤 ", self.on_read_turn, make_audio)
+
+    def on_read_turn(self, event):
+        """Mic thread: only enqueue (cheap)."""
+        words = [self.cfg._get(w, "text", "") for w in (self.cfg._get(event, "words") or [])]
+        self.read_q.put((self.cfg._get(event, "turn_order", 0), words,
+                         bool(self.cfg._get(event, "end_of_turn"))))
+
+    # ---------- read-along (UI thread) ----------
+    def _note_words(self, idx, added):
+        """Called after `added` was inserted at `idx`: remember each word's place."""
+        if self.tracker is None:
+            return
+        t = self.text
+        now = time.monotonic()
+        for m in WORD_RE.finditer(added):
+            raw = m.group(0)
+            core = raw.strip(".,!?;:\"'()[]{}<>`“”‘’…")
+            if not any(ch.isalnum() for ch in core):
+                continue
+            self.read_seq += 1
+            mark = f"rw{self.read_seq}"
+            t.mark_set(mark, f"{idx} + {m.start() + raw.find(core)}c")
+            t.mark_gravity(mark, "left")
+            self.read_words[mark] = (len(core), core)
+            for old in self.tracker.add_word(mark, core, now):
+                self.read_words.pop(old, None)
+                try:
+                    t.mark_unset(old)
+                except tk.TclError:
+                    pass
+
+    def _note_live(self, idx, text):
+        """The grey live words were redrawn as `text` at `idx`: read-along follows them
+        too (with this model, words stay grey until the speaker pauses)."""
+        if self.tracker is None:
+            return
+        t = self.text
+        for mark in self.live_marks:
+            self.read_words.pop(mark, None)
             try:
-                client.disconnect(terminate=True)
-            except Exception:
+                t.mark_unset(mark)
+            except tk.TclError:
                 pass
+        self.live_marks = []
+        items = []
+        for m in WORD_RE.finditer(text):
+            raw = m.group(0)
+            core = raw.strip(".,!?;:\"'()[]{}<>`“”‘’…")
+            if not any(ch.isalnum() for ch in core):
+                continue
+            mark = f"lv{len(self.live_marks)}"
+            t.mark_set(mark, f"{idx} + {m.start() + raw.find(core)}c")
+            t.mark_gravity(mark, "left")
+            self.read_words[mark] = (len(core), core)
+            self.live_marks.append(mark)
+            items.append((mark, core))
+        self.tracker.set_live(items)
+
+    def _apply_reading(self):
+        """Feed what the user said to the tracker; move the yellow word if needed."""
+        if self.tracker is None:
+            return
+        moved = None
+        for _ in range(200):
+            try:
+                turn, words, end = self.read_q.get_nowait()
+            except queue.Empty:
+                break
+            key = self.tracker.hear(turn, words, end)
+            if key is not None:
+                moved = key
+            if READ_DEBUG:
+                self._debug_reading(turn, words, end, key)
+        if moved is not None:
+            self._show_reading(moved)
+
+    def _debug_reading(self, turn, words, end, key):
+        """LOCKLINE_READ_DEBUG only: log what the mic heard and what the highlight did."""
+        tr = self.tracker
+        now = tr.clock()
+        heard = [norm_word(w) for w in words][-6:]
+        last = heard[-1] if heard else ""
+        allw = tr.all_words()
+        too_new = [w.norm for w in allw if now - w.t < tr.echo_seconds and last
+                   and same_word(last, w.norm)]
+        newest = " ".join(f"{w.norm}({now - w.t:.1f}s)" for w in allw[-6:]) + f" [{len(tr.live)} live]"
+        cur = self.read_words.get(tr.current_key(), (0, "-"))[1] if tr.pos is not None else "-"
+        line = (f"{time.strftime('%H:%M:%S')} turn={turn} end={int(end)} heard=[{' '.join(heard)}]"
+                f" -> {'MOVED to ' + self.read_words.get(key, (0, '?'))[1] if key else 'no move'}"
+                f" | yellow={cur} | newest: {newest}"
+                + (f" | last word only in too-new text: {too_new}" if too_new and not key else ""))
+        try:
+            with open(os.path.join(READ_DEBUG, "readalong_debug.log"), "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+    def _show_reading(self, mark):
+        t = self.text
+        t.tag_remove("reading", "1.0", "end")
+        entry = self.read_words.get(mark)
+        if not entry:
+            return
+        n, word = entry
+        try:
+            if t.get(mark, f"{mark} + {n}c") == word:   # text still there (not trimmed/cleared)
+                t.tag_add("reading", mark, f"{mark} + {n}c")
+        except tk.TclError:
+            pass
+
+    def _reset_reading(self):
+        if self.tracker is None:
+            return
+        self.tracker.reset()
+        for mark in self.read_words:
+            try:
+                self.text.mark_unset(mark)
+            except tk.TclError:
+                pass
+        self.read_words.clear()
+        self.live_marks = []
+        while not self.read_q.empty():
+            try:
+                self.read_q.get_nowait()
+            except queue.Empty:
+                break
 
     def on_turn(self, event):
         turn = self.cfg._get(event, "turn_order", 0)
@@ -641,6 +884,9 @@ class CaptionBox:
                 if msg[0] == "status":
                     self.set_status(msg[1][:90], msg[2])
                     continue
+                if msg[0] == "mic":
+                    self.mic_status.configure(text=msg[1][:60], fg=msg[2])
+                    continue
                 t = self.text
                 t.configure(state="normal")
                 ranges = t.tag_ranges("live")
@@ -661,6 +907,7 @@ class CaptionBox:
                             if head:
                                 t.insert(idx, head, ())
                                 self._note_sentences(idx, head)
+                                self._note_words(idx, head)
                                 idx = self._ins()
                         idx = self._insert_pause_break(idx)
                     self.last_words_at = now
@@ -672,11 +919,17 @@ class CaptionBox:
                     t.insert(idx, text, ())
                 elif msg[0] == "live" and text:
                     t.insert(idx, text, "live")
+                if msg[0] == "live":
+                    try:
+                        self._note_live(idx, text)
+                    except tk.TclError:
+                        pass
                 t.configure(state="disabled")
                 changed = True
                 if msg[0] == "add":
                     try:
                         self._note_sentences(idx, text)
+                        self._note_words(idx, text)
                     except tk.TclError:
                         pass
         except queue.Empty:
@@ -696,6 +949,9 @@ class CaptionBox:
             if not self.follow and time.monotonic() - self._last_wheel > FOLLOW_RESUME_SECONDS:
                 self.resume_follow()             # scrolled back a while ago: go live again
             self._apply_spacy_results()
+            if changed and self.tracker is not None and self.tracker.pos is not None:
+                self._show_reading(self.tracker.current_key())   # text was redrawn
+            self._apply_reading()
             self._schedule_pump()
         except tk.TclError:
             pass  # window was closed

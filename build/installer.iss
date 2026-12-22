@@ -1,7 +1,10 @@
 ; Inno Setup script for Lockline Live. Build with build\build.ps1
 #define AppName "Lockline Live"
-#define AppVersion "1.0.0"
+#define AppVersion "1.1.0"
 #define AppExe "LocklineLive.exe"
+#ifndef SrcDir
+  #define SrcDir "..\dist\Lockline Live"
+#endif
 
 [Setup]
 AppId={{6C1B7E2A-4F0D-4A57-9C3E-7B1D2A9F5E10}
@@ -26,7 +29,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"
 
 [Files]
-Source: "..\dist\Lockline Live\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SrcDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"

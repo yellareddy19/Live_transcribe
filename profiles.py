@@ -31,6 +31,19 @@ MODES = [
     ("balanced", "balanced"),
     ("min_latency", "min_latency  (fastest)"),
 ]
+DEFAULT_MIC_LABEL = "Windows default microphone"
+
+
+def microphone_choices(saved=""):
+    """(value, label) list for the Microphone dropdown; keeps a saved mic that is
+    not connected right now so the profile choice isn't lost."""
+    names = live_sdk.list_microphones()
+    choices = [("", DEFAULT_MIC_LABEL)] + [(n, n) for n in names]
+    if saved and saved not in names:
+        choices.append((saved, saved + "  (not connected)"))
+    return choices
+
+
 AUDIO_SOURCES = [("computer", "Computer audio (Zoom, Teams, browser…)"), ("mic", "Microphone")]
 THEMES = [("dark", "Dark"), ("light", "Light")]
 
@@ -193,6 +206,8 @@ def build_settings(parsed, options, api_key):
     s.MODE = options.get("mode") or DEFAULT_MODE
     s.AUDIO_SOURCE = options.get("audio") or "computer"
     s.THEME = options.get("theme") or "dark"
+    s.READ_ALONG = str(options.get("read_along", "0")) == "1"
+    s.MIC_DEVICE = options.get("mic") or ""
     return s
 
 
@@ -210,7 +225,8 @@ def _profile_path(name):
 
 
 PROFILE_KEYS = ("topic_prompt", "key_terms", "master_terms", "extra_terms",
-                "model", "mode", "audio", "theme")
+                "model", "mode", "audio", "theme", "read_along",   # read_along: "1" / "0"
+                "mic")                                             # mic: device name, "" = default
 
 
 def resource_path(name):
@@ -248,6 +264,8 @@ def live_sdk_profile():
         "mode": live_sdk.MODE if live_sdk.MODE in dict(MODES) else DEFAULT_MODE,
         "audio": live_sdk.AUDIO_SOURCE if live_sdk.AUDIO_SOURCE in dict(AUDIO_SOURCES) else "computer",
         "theme": getattr(live_sdk, "THEME", "dark"),
+        "read_along": "1" if getattr(live_sdk, "READ_ALONG", False) else "0",
+        "mic": getattr(live_sdk, "MIC_DEVICE", ""),
     }
 
 
