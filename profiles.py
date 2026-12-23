@@ -190,7 +190,8 @@ def has_errors(errors):
 # ---------------------------------------------------------------- settings
 _COPIED = ("SAMPLE_RATE", "SHOW_LIVE_WORD", "PAUSE_GAP_SECONDS", "PAUSE_LINE_BREAKS",
            "BOLD_KNOWN_TERMS", "BOLD_SPACY", "BOLD_STYLE", "HIGHLIGHT_COLOR",
-           "_get", "split_words", "computer_audio_stream", "microphone_stream")
+           "_get", "split_words", "new_locked_words", "computer_audio_stream",
+           "microphone_stream")
 
 
 def build_settings(parsed, options, api_key):

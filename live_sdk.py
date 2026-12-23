@@ -264,6 +264,7 @@ SAMPLE_RATE = 16000
 # PyAudio() / open / close / terminate goes through this lock (streams still run in parallel).
 PA_LOCK = threading.RLock()
 FRAMES_PER_BUFFER = 800  # 50 ms
+SILENCE_WAIT = 0.1       # s without computer sound before that much silence is sent
 
 logging.basicConfig(level=logging.WARNING)
 
@@ -275,6 +276,7 @@ GREY, RESET = "\033[90m", "\033[0m"
 SAVE, RESTORE_CLEAR = "\0337", "\0338\033[J"
 
 printed = {}       # turn_order -> number of locked words printed
+shown_end = {}     # turn_order -> end time (ms) of the last word printed
 finished = set()   # turns already completed
 tail_shown = [False]
 
@@ -301,6 +303,39 @@ def split_words(event):
     return texts[:-1], texts[-1:]   # fallback: last word is still live
 
 
+def new_locked_words(event, locked, done, shown_end):
+    """Which of this turn's locked words are not on screen yet.
+
+    `done` = how many locked words were taken so far, `shown_end` = end time (ms) of the
+    last word shown (None = unknown). Returns (new_words, done, shown_end).
+
+    Counting alone breaks when the final turn groups words differently from the
+    earlier updates ("five hundred" -> "500"): words get skipped or shown twice. So
+    when the words carry usable times, a word counts as already shown when its middle
+    lies before the end of the last word shown. Without times it counts, as before."""
+    words = (_get(event, "words") or [])[:len(locked)]
+    times = []
+    if len(words) == len(locked):
+        for w in words:
+            s, e = _get(w, "start"), _get(w, "end")
+            if not isinstance(s, (int, float)) or not isinstance(e, (int, float)) or e < s:
+                times = []
+                break
+            times.append((s, e))
+    if times and (times[-1][1] <= 0 or any(a[0] > b[0] for a, b in zip(times, times[1:]))):
+        times = []                               # all zero or out of order: not usable
+    if not times or shown_end is None:
+        new = locked[done:]
+    else:
+        first = next((i for i, (s, e) in enumerate(times) if (s + e) / 2 > shown_end), len(times))
+        new = locked[first:]
+    if times and (new or shown_end is not None):
+        shown_end = max(shown_end or 0, times[-1][1])
+    elif new and not times:
+        shown_end = None                         # times unknown: count from here on
+    return new, max(done, len(locked)), shown_end
+
+
 def clear_tail():
     if tail_shown[0]:
         sys.stdout.write(RESTORE_CLEAR)
@@ -324,10 +359,9 @@ def on_turn(client, event: TurnEvent):
     clear_tail()
 
     done = printed.get(turn, 0)
-    new = locked[done:]
+    new, printed[turn], shown_end[turn] = new_locked_words(event, locked, done, shown_end.get(turn))
     if new:
         sys.stdout.write(("" if done == 0 else " ") + " ".join(new))
-        printed[turn] = len(locked)
 
     if end:
         sys.stdout.write("\n")
@@ -391,14 +425,61 @@ def find_microphone(audio, name):
     return None
 
 
+class Resampler:
+    """16-bit chunks at `rate` Hz / `channels` -> 16 kHz mono 16-bit, chunk by chunk.
+
+    Sound above 8 kHz is filtered out first (windowed-sinc low-pass). Without that
+    filter it folds back into the speech band as distortion ("s", "f", "th" sounds,
+    music, noise) and the speech engine guesses more words wrong. The filter state is
+    kept between chunks, so chunk edges leave no clicks. Delay: TAPS/2 input samples
+    (about 1.3 ms at 48 kHz). Numpy only."""
+    TAPS = 127
+    CUTOFF_HZ = 7000
+
+    def __init__(self, rate, channels, out_rate=SAMPLE_RATE):
+        self.rate, self.channels, self.out_rate = int(rate), max(1, int(channels)), int(out_rate)
+        self.step = self.rate / self.out_rate
+        if self.rate > self.out_rate:
+            fc = self.CUTOFF_HZ / self.rate
+            n = np.arange(self.TAPS) - (self.TAPS - 1) / 2
+            h = 2 * fc * np.sinc(2 * fc * n) * np.blackman(self.TAPS)
+            self.h = h / h.sum()
+        else:
+            self.h = None                       # upsampling / same rate: nothing to remove
+        self.reset()
+
+    def reset(self):
+        """Forget the previous audio (after a gap filled with silence)."""
+        self.hist = np.zeros(self.TAPS - 1 if self.h is not None else 0)
+        self.last = 0.0      # last filtered sample of the previous chunk
+        self.pos = 1.0       # where the next output sample lies, counted from `last`
+
+    def process(self, data):
+        pcm = np.frombuffer(data, dtype=np.int16)
+        if self.channels == 1 and self.rate == self.out_rate:
+            return bytes(data)
+        if self.channels > 1:
+            pcm = pcm[:len(pcm) - len(pcm) % self.channels].reshape(-1, self.channels).mean(axis=1)
+        else:
+            pcm = pcm.astype(np.float64)
+        if self.rate == self.out_rate:
+            out = pcm
+        else:
+            if self.h is not None:
+                x = np.concatenate((self.hist, pcm))
+                pcm = np.convolve(x, self.h, mode="valid")      # one output per input sample
+                self.hist = x[len(x) - (self.TAPS - 1):]
+            z = np.concatenate(([self.last], pcm))
+            at = np.arange(self.pos, len(z) - 1 + 1e-9, self.step)
+            out = np.interp(at, np.arange(len(z)), z)
+            self.pos = (at[-1] + self.step if len(at) else self.pos) - (len(z) - 1)
+            self.last = z[-1]
+        return np.clip(np.rint(out), -32768, 32767).astype(np.int16).tobytes()
+
+
 def _to_16k_mono(data, channels, rate):
-    pcm = np.frombuffer(data, dtype=np.int16)
-    if channels > 1:
-        pcm = pcm.reshape(-1, channels).mean(axis=1)
-    if rate != SAMPLE_RATE:
-        n_out = int(len(pcm) * SAMPLE_RATE / rate)
-        pcm = np.interp(np.linspace(0, len(pcm) - 1, n_out), np.arange(len(pcm)), pcm)
-    return np.clip(pcm, -32768, 32767).astype(np.int16).tobytes()
+    """One-off conversion of a whole buffer (streams use a Resampler per stream)."""
+    return Resampler(rate, channels).process(data)
 
 
 def microphone_stream(device_name=None):
@@ -427,10 +508,11 @@ def microphone_stream(device_name=None):
         except Exception:
             audio.terminate()
             raise
+    resampler = Resampler(rate, channels)
     try:
         while True:
             data = stream.read(frames, exception_on_overflow=False)
-            yield data if dev is None else _to_16k_mono(data, channels, rate)
+            yield data if dev is None else resampler.process(data)
     finally:
         with PA_LOCK:
             stream.stop_stream()
@@ -486,23 +568,20 @@ def computer_audio_stream():
                 raise
         time.sleep(pause)
 
-    silence = np.zeros(FRAMES_PER_BUFFER, dtype=np.int16).tobytes()
+    resampler = Resampler(rate, channels)
+    # Windows sends nothing when no sound is playing. Fill the gap with silence of the
+    # same length as the wait (100 ms per 100 ms), so AssemblyAI hears pauses at their
+    # real length: it ends the turn (grey words turn white) on time, not twice as late.
+    silence = np.zeros(int(SAMPLE_RATE * SILENCE_WAIT), dtype=np.int16).tobytes()
     try:
         while True:
             try:
-                data = q.get(timeout=0.1)
+                data = q.get(timeout=SILENCE_WAIT)
             except queue.Empty:
-                # Windows sends nothing when no sound is playing; send silence
+                resampler.reset()        # the next sound starts fresh after the gap
                 yield silence
                 continue
-            pcm = np.frombuffer(data, dtype=np.int16)
-            if channels > 1:
-                pcm = pcm.reshape(-1, channels).mean(axis=1)
-            if rate != SAMPLE_RATE:
-                n_out = int(len(pcm) * SAMPLE_RATE / rate)
-                pcm = np.interp(np.linspace(0, len(pcm) - 1, n_out),
-                                np.arange(len(pcm)), pcm)
-            yield np.clip(pcm, -32768, 32767).astype(np.int16).tobytes()
+            yield resampler.process(data)
     finally:
         with PA_LOCK:
             stream.stop_stream()

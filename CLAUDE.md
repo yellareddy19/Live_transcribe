@@ -41,20 +41,23 @@ with keyword bolding done locally.
   `run_mic` = read-along). Re-launches itself with `.venv` Python when run as `__main__`.
 - `live_sdk.py` — settings (EDIT BEFORE EACH MEETING block), `KEY_TERMS` +
   `check_key_terms()`, `HIGHLIGHT_TERMS`, `.env` loader, audio generators,
-  `split_words()` / `_get()` helpers, and a standalone terminal transcriber. Audio:
-  `computer_audio_stream()` (loopback, retries a refused start), `microphone_stream(name)`
-  (named device at its native rate → 16 kHz mono), `list_microphones()`, `PA_LOCK`.
+  `split_words()` / `new_locked_words()` / `_get()` helpers, and a standalone terminal
+  transcriber. Audio: `computer_audio_stream()` (loopback, retries a refused start; a gap
+  with no sound is filled with silence of the same length, `SILENCE_WAIT`),
+  `microphone_stream(name)` (named device at its native rate), both converted to 16 kHz
+  mono by `Resampler` (stateful anti-alias FIR, numpy only, ~1.3 ms delay — never go back
+  to plain `np.interp`: it aliases >8 kHz into speech), `list_microphones()`, `PA_LOCK`.
 - `highlighter.py` — `TermMatcher` (pure Python phrase matcher) and
   `SpacyWorker` (background thread). No Tk code here; keep it that way.
-- `test_bolding.py`, `test_scroll_pause.py`, `test_app.py`, `test_read_along.py` —
-  offline tests (see below).
+- `test_bolding.py`, `test_scroll_pause.py`, `test_app.py`, `test_read_along.py`,
+  `test_audio.py` — offline tests (see below).
 
 ## Threads and data flow
 
 ```
 transcription thread (CaptionBox.run / on_turn)
     -> ui_q  ("add" text | "live" text | "status")
-UI thread: pump() every 50 ms
+UI thread: pump() every PUMP_MS (20 ms)
     -> inserts text, known-term bolding, sentence -> SpacyWorker.submit()
 spaCy thread: SpacyWorker._run()
     -> results queue -> pump() -> _apply_spacy_results() adds "bold" tags
@@ -82,6 +85,11 @@ read-along thread (CaptionBox.run_mic / on_read_turn, only with READ_ALONG)
 7. spaCy missing/failing must leave the box fully working (known-term bolding still on).
 
 ## Gotchas
+
+- **Locked words:** `on_turn` picks new white words with `new_locked_words()`: by word
+  times (a word is shown once its middle is past the end of the last shown word), so a
+  final turn that regroups words ("five hundred" → "500") never skips or repeats one;
+  without times it counts words. Shown text is never rewritten.
 
 - **Audio/sessions:** PortAudio init/open/terminate is not thread-safe — always under
   `live_sdk.PA_LOCK` (2 captures starting together segfaulted). `_session()` retries
@@ -111,7 +119,7 @@ read-along thread (CaptionBox.run_mic / on_read_turn, only with READ_ALONG)
 
 ## Running tests
 
-Always run all five before committing UI, bolding or app changes:
+Always run all six before committing UI, bolding, audio or app changes:
 
 ```powershell
 .venv\Scripts\python.exe test_bolding.py
@@ -119,6 +127,7 @@ Always run all five before committing UI, bolding or app changes:
 .venv\Scripts\python.exe test_scroll_pause.py
 .venv\Scripts\python.exe test_app.py
 .venv\Scripts\python.exe test_read_along.py
+.venv\Scripts\python.exe test_audio.py
 ```
 
 Set `PYTHONIOENCODING=utf-8` when piping test output (the tests print emoji).

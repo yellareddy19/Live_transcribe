@@ -1,6 +1,6 @@
 ; Inno Setup script for Lockline Live. Build with build\build.ps1
 #define AppName "Lockline Live"
-#define AppVersion "1.1.0"
+#define AppVersion "1.1.1"
 #define AppExe "LocklineLive.exe"
 #ifndef SrcDir
   #define SrcDir "..\dist\Lockline Live"

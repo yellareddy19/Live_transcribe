@@ -208,6 +208,7 @@ simulate words arriving one at a time:
 .venv\Scripts\python.exe test_scroll_pause.py         # scrolling, wheel/touchpad, pause breaks
 .venv\Scripts\python.exe test_app.py                 # app: paste parser, validation, profiles, setup screen, ⚙
 .venv\Scripts\python.exe test_read_along.py          # read-along tracker, yellow highlight, microphone choice
+.venv\Scripts\python.exe test_audio.py              # audio conversion (anti-alias filter), new-word picking
 ```
 
 ## Project structure
@@ -223,6 +224,7 @@ test_app.py          app tests
 run_app.bat          double-click launcher for the app (from source)
 reading_tracker.py   read-along: matches what you say to the transcript (no UI code)
 test_read_along.py   read-along tests
+test_audio.py        audio conversion + word-picking tests
 live_box.py          floating caption window (UI, scrolling, bolding, themes)
 live_sdk.py          settings, key terms, .env loader, audio capture, AssemblyAI helpers
 highlighter.py       term matcher + spaCy background worker (no UI code)

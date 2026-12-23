@@ -82,6 +82,10 @@ from reading_tracker import ReadingTracker, norm_word, same_word
 # read-along mic to that folder (local files only). Off unless set.
 READ_DEBUG = os.environ.get("LOCKLINE_READ_DEBUG", "")
 
+# The UI picks up new words this often (ms). 20 ms keeps the wait between a word
+# arriving and it appearing at ~10 ms on average; idle ticks cost next to nothing.
+PUMP_MS = 20
+
 
 def _record_debug_audio(gen):
     import wave
@@ -137,7 +141,7 @@ class CaptionBox:
         self.follow = True
         self._last_wheel = 0.0
         self._wheel_acc = 0.0
-        self.printed, self.finished = {}, set()
+        self.printed, self.finished, self.shown_end = {}, set(), {}
         # pause break: no words for this long -> next text starts after line breaks
         self.pause_seconds = float(getattr(self.cfg, "PAUSE_GAP_SECONDS", 8))
         self.pause_breaks = int(getattr(self.cfg, "PAUSE_LINE_BREAKS", 2))
@@ -632,7 +636,7 @@ class CaptionBox:
     # ---------- transcription thread ----------
     def start(self):
         self.stop_event = threading.Event()
-        self.printed, self.finished = {}, set()
+        self.printed, self.finished, self.shown_end = {}, set(), {}
         self.worker = threading.Thread(target=self.run, daemon=True)
         self.worker.start()
         if self.read_along:
@@ -862,10 +866,10 @@ class CaptionBox:
         if end:
             locked, live = locked + live, []
         done = self.printed.get(turn, 0)
-        new = locked[done:]
+        new, self.printed[turn], self.shown_end[turn] = self.cfg.new_locked_words(
+            event, locked, done, self.shown_end.get(turn))
         if new:
             self.ui_q.put(("add", ("" if done == 0 else " ") + " ".join(new)))
-            self.printed[turn] = len(locked)
         if end:
             self.finished.add(turn)
             self.ui_q.put(("live", ""))
@@ -998,7 +1002,7 @@ class CaptionBox:
                 self.root.after_cancel(self._pump_id)
             except tk.TclError:
                 pass
-        self._pump_id = self.root.after(50, self.pump)
+        self._pump_id = self.root.after(PUMP_MS, self.pump)
 
 
 if __name__ == "__main__":
